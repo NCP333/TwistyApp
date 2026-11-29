@@ -1,0 +1,17 @@
+// Cloudflare settings for the Twisty price helper.
+// Cloudflare deploys this folder from GitHub. Keys are added as secrets in the dashboard, never here.
+{
+  "name": "twisty-prices",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "twisty-prices",
+      "database_id": "5e240c9c-6f4f-473e-b97b-e43beb4f7cb0"
+    }
+  ],
+  // keep request logs so problems with Fuel Finder can be diagnosed in the dashboard
+  "observability": { "enabled": true }
+}
