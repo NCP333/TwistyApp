@@ -3,7 +3,11 @@
 'use strict';
 
 const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
-const GM_MAX_WAYPOINTS = 9;   // Google Maps directions links accept up to 9 waypoints between origin and destination
+const GM_MAX_WAYPOINTS = 9;
+// Twisty price helper (Cloudflare Worker holding the Fuel Finder keys). Empty = live prices off.
+const PRICE_HELPER_URL = '';
+const FUELS = { E10: 'Unleaded (E10)', E5: 'Super unleaded (E5)', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Premium diesel' };
+const FUEL_SHORT = { E10: 'E10', E5: 'E5', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Prem. diesel', B10: 'B10', HVO: 'HVO' };   // Google Maps directions links accept up to 9 waypoints between origin and destination
 
 const POI_KINDS = {
   biker:   { label: 'Biker café',   radius: 3000, color: '#df2459' },
@@ -17,6 +21,8 @@ const RX_CYCLE = /bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|chain ?
 
 const P = {
   kinds: new Set(store.get('poiKinds', ['biker', 'cycling', 'lists'])),
+  fuel: store.get('fuelType', 'E10'),
+  pricesNote: '',
   results: [],
   layer: L.layerGroup().addTo(map),
   ctl: null,
@@ -77,7 +83,7 @@ function overpassQuery(area, kinds) {
   }
   if (kinds.has('cycling')) q.push(`nwr["amenity"="cafe"]["name"~"bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|cadence|domestique|radl",i]${A(3000)};`);
   if (kinds.has('cafe')) q.push(`nwr["amenity"="cafe"]${A(600)};`);
-  if (kinds.has('fuel')) q.push(`nwr["amenity"="fuel"]${A(500)};`);
+  if (kinds.has('fuel') && !PRICE_HELPER_URL) q.push(`nwr["amenity"="fuel"]${A(500)};`);
   if (!q.length) return null;
   return `[out:json][timeout:45];(${q.join('')});out center tags 400;`;
 }
@@ -133,6 +139,11 @@ async function findPois() {
         out.push({ id: e.type + e.id, name: t.amenity === 'fuel' && t.brand && !nm.toLowerCase().includes(t.brand.toLowerCase()) ? `${t.brand} · ${nm}` : nm, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
       }
     }
+    if (kinds.has('fuel') && PRICE_HELPER_URL) {
+      poiStatus('Getting live fuel prices…');
+      try { out.push(...await fetchFuelPrices(area, P.ctl.signal)); }
+      catch (e) { if (e.name === 'AbortError') throw e; P.pricesNote = e.message + ' Showing other stops only.'; }
+    }
     if (kinds.has('lists')) {
       for (const lst of store.get('lists', [])) for (const p of lst.places) out.push({ id: 'l' + lst.id + p.lat + p.lng, name: p.n, lat: p.lat, lng: p.lng, kind: 'list', note: p.d, src: lst.name });
     }
@@ -152,20 +163,52 @@ async function findPois() {
     }
     const rankKind = { biker: 0, list: 1, cycling: 2, cafe: 3, fuel: 4 };
     res.sort(area.route ? (a, b) => a.along - b.along : (a, b) => rankKind[a.kind] - rankKind[b.kind] || a.off - b.off);
-    P.results = res.slice(0, 120);
+    P.results = res.slice(0, 150);
+    markCheapest(P.results);
     renderPois();
-    poiStatus(P.results.length ? '' : (area.route ? 'Nothing found near this route. Try “Any café”, or search Google Maps.' : 'Nothing found here. Try “Any café”, zoom out a little, or search Google Maps.'));
+    poiStatus(P.pricesNote || (P.results.length ? '' : (area.route ? 'Nothing found near this route. Try “Any café”, or search Google Maps.' : 'Nothing found here. Try “Any café”, zoom out a little, or search Google Maps.')));
     if (P.results.length && !area.route) map.fitBounds(L.latLngBounds(P.results.map((p) => [p.lat, p.lng])).pad(0.2), { maxZoom: 13 });
   } catch (e) { if (e.name !== 'AbortError') poiStatus(e.message); }
   finally { $('poiFind').disabled = false; }
 }
 function poiStatus(m) { $('poiStatus').textContent = m || ''; }
 
+/* ---------- live UK fuel prices (Fuel Finder via the price helper) ---------- */
+const titleCase = (s) => (s && s === s.toUpperCase() ? s.toLowerCase().replace(/\b([a-z])/g, (c) => c.toUpperCase()).replace(/\b(Bp|Esso|Mfg|Uk|Ltd|Jet|Asda|Tesco)\b/gi, (w) => ({ bp: 'BP', mfg: 'MFG', uk: 'UK', ltd: 'Ltd' }[w.toLowerCase()] || w)) : s || '');
+async function fetchFuelPrices(area, signal) {
+  const body = area.line ? { line: area.line.map(([a, b]) => [+a.toFixed(5), +b.toFixed(5)]), radius: POI_KINDS.fuel.radius } : { bbox: area.bbox };
+  const r = await fetch(PRICE_HELPER_URL.replace(/\/$/, '') + '/stations', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' }, signal });
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !j) throw new Error(j?.error || `Fuel prices are unavailable right now (${r.status}).`);
+  P.pricesNote = j.complete ? '' : 'Fuel prices are still loading for the first time, so some stations may be missing. Search again in a minute.';
+  return (j.stations || []).filter((s) => !s.closed).map((s) => {
+    const brand = titleCase(s.brand), name = titleCase(s.name);
+    return { id: 'ff' + s.id, name: brand && !name.toLowerCase().includes(brand.toLowerCase()) ? `${brand} · ${name}` : name || brand, lat: s.lat, lng: s.lng, kind: 'fuel',
+      prices: s.prices || {}, postcode: s.postcode, address: titleCase(s.address), motorway: s.motorway, supermarket: s.supermarket,
+      amenities: s.amenities || [], open24: !!s.hours?.usual_days && Object.values(s.hours.usual_days).every((d) => d?.is_24_hours), src: 'Fuel Finder' };
+  });
+}
+function priceFor(p) { return p.prices?.[P.fuel]?.p ?? null; }
+function ago(iso) {
+  const t = Date.parse(iso); if (!t) return '';
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 60 ? `${Math.max(1, m)} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+}
+function markCheapest(list) {
+  let best = null;
+  for (const p of list) { p.cheapest = false; const v = priceFor(p); if (v != null && !p.motorway && (best == null || v < priceFor(best))) best = p; }
+  if (best) best.cheapest = true;
+}
+
 /* ---------- rendering ---------- */
 const CUP = '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9Zm12 1h1.5a2.5 2.5 0 0 1 0 5H16" fill="none" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/><path d="M8 3c-1 1.5 1 2 0 4M12 3c-1 1.5 1 2 0 4" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>';
 const PUMP = '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M5 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16M4 21h12M7 8h6M15 10h2l2 2v6a1.5 1.5 0 0 0 3 0V9l-3-3" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>';
-function poiIcon(kind, onRoute) {
+function poiIcon(kind, onRoute, p) {
   const k = POI_KINDS[kind] || POI_KINDS.cafe;
+  const v = p && kind === 'fuel' ? priceFor(p) : null;
+  if (v != null) {
+    return L.divIcon({ className: '', html: `<div class="price-mk${p.cheapest ? ' best' : ''}${onRoute ? ' on' : ''}">${PUMP}<span>${v.toFixed(1)}</span></div>`, iconSize: [64, 26], iconAnchor: [32, 13], popupAnchor: [0, -12] });
+  }
   return L.divIcon({ className: '', html: `<div class="poi-mk${onRoute ? ' on' : ''}" style="background:${k.color}">${kind === 'fuel' ? PUMP : CUP}</div>`, iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -14] });
 }
 function gmPlaceUrl(p) { return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name + ' ' + p.lat.toFixed(5) + ',' + p.lng.toFixed(5))}`; }
@@ -174,13 +217,25 @@ function isOnRoute(p) { const c = S.cands[S.sel]; return !!c?.locs.some((l) => l
 function poiPopup(p) {
   const box = el('div', { class: 'popup-actions' },
     el('b', { text: p.name }),
-    el('small', { class: 'pp-sub', text: [POI_KINDS[p.kind].label, p.kind === 'list' ? p.src : null, p.off != null && p.along != null ? `km ${Math.round(p.along / 1000)} · ${fmtDist(p.off, true)} off route` : null].filter(Boolean).join(' · ') }));
+    el('small', { class: 'pp-sub', text: [POI_KINDS[p.kind].label, p.kind === 'list' ? p.src : null, p.off != null && p.along != null ? `${fmtDist(p.along)} in · ${fmtDist(p.off, true)} off route` : null].filter(Boolean).join(' · ') }));
+  if (p.prices && Object.keys(p.prices).length) {
+    const tbl = el('table', { class: 'pp-prices' });
+    for (const f of ['E10', 'E5', 'B7_STANDARD', 'B7_PREMIUM']) {
+      const pr = p.prices[f]; if (!pr) continue;
+      tbl.append(el('tr', { class: f === P.fuel ? 'mine' : '' }, el('td', { text: FUEL_SHORT[f] }), el('td', { class: 'num', text: pr.p.toFixed(1) + 'p' }), el('td', { class: 'pp-age', text: ago(pr.t) })));
+    }
+    box.append(tbl);
+    const extra = [p.cheapest ? 'Cheapest on this search' : null, p.open24 ? 'Open 24 h' : null, p.motorway ? 'Motorway services' : null, p.amenities?.includes('customer_toilets') ? 'Toilets' : null, p.amenities?.includes('air_pump_or_screenwash') ? 'Air' : null].filter(Boolean);
+    if (extra.length) box.append(el('small', { class: 'pp-sub', text: extra.join(' · ') }));
+    if (p.address) box.append(el('small', { class: 'pp-sub', text: [p.address, p.postcode].filter(Boolean).join(', ') }));
+    box.append(el('small', { class: 'pp-src', text: 'Prices: Fuel Finder, GOV.UK (OGL v3.0)' }));
+  }
   if (p.hours) box.append(el('small', { class: 'pp-sub', text: 'Hours: ' + p.hours }));
   if (p.note) box.append(el('small', { class: 'pp-sub', text: p.note.slice(0, 140) }));
   box.append(isOnRoute(p)
     ? el('button', { class: 'alt', text: 'Remove from route', onclick: () => { map.closePopup(); removePoiFromRoute(p); } })
     : el('button', { text: S.cands[S.sel] ? 'Add to route' : 'Ride here', onclick: () => { map.closePopup(); addPoiToRoute(p); } }));
-  box.append(el('a', { class: 'pp-link', href: gmPlaceUrl(p), target: '_blank', rel: 'noopener', text: p.kind === 'fuel' ? 'See live prices on Google Maps' : 'Open in Google Maps' }));
+  box.append(el('a', { class: 'pp-link', href: gmPlaceUrl(p), target: '_blank', rel: 'noopener', text: p.kind === 'fuel' && !p.prices ? 'See live prices on Google Maps' : 'Open in Google Maps' }));
   if (p.web && /^https?:\/\//.test(p.web)) box.append(el('a', { class: 'pp-link', href: p.web, target: '_blank', rel: 'noopener', text: 'Website' }));
   return box;
 }
@@ -190,13 +245,15 @@ function renderPois() {
   const ul = $('poiList'); ul.replaceChildren();
   for (const p of P.results) {
     const on = isOnRoute(p);
-    const m = L.marker([p.lat, p.lng], { icon: poiIcon(p.kind, on), zIndexOffset: on ? 500 : 0 }).addTo(P.layer);
+    const m = L.marker([p.lat, p.lng], { icon: poiIcon(p.kind, on, p), zIndexOffset: on ? 500 : p.cheapest ? 400 : 0 }).addTo(P.layer);
     m.bindPopup(() => poiPopup(p), { closeButton: false });
-    const where = p.along != null ? `km ${Math.round((S.units === 'mi' ? p.along / 1609.344 : p.along / 1000))} · ${fmtDist(p.off, true)} off` : fmtDist(p.off, true) + ' away';
+    const where = p.along != null ? `${S.units === 'mi' ? 'mile' : 'km'} ${Math.round((S.units === 'mi' ? p.along / 1609.344 : p.along / 1000))} · ${fmtDist(p.off, true)} off` : fmtDist(p.off, true) + ' away';
+    const v = p.kind === 'fuel' ? priceFor(p) : null;
+    const label = v != null ? `${FUEL_SHORT[P.fuel]} ${v.toFixed(1)}p${p.cheapest ? ' · cheapest' : ''}${p.motorway ? ' · motorway' : ''}` : POI_KINDS[p.kind].label;
     ul.append(el('li', {},
       el('span', { class: 'poi-dot', style: `background:${POI_KINDS[p.kind].color}` }),
       el('button', { class: 'poi-name', onclick: () => { map.flyTo([p.lat, p.lng], 15, { duration: 0.6 }); setTimeout(() => m.openPopup(), 650); } },
-        el('b', { text: p.name }), el('small', { text: `${POI_KINDS[p.kind].label}${p.kind === 'list' ? ' · ' + p.src : ''} · ${where}` })),
+        el('b', { text: p.name }), el('small', { class: p.cheapest ? 'cheap' : '', text: `${label}${p.kind === 'list' ? ' · ' + p.src : ''} · ${where}` })),
       on ? el('button', { class: 'mini on', text: 'Added', onclick: () => removePoiFromRoute(p) })
          : el('button', { class: 'mini', text: S.cands[S.sel] ? 'Add' : 'Go', onclick: () => addPoiToRoute(p) })));
   }
@@ -409,7 +466,13 @@ function renderLists() {
 /* ---------- controls ---------- */
 function syncPoiChips() {
   $('poiChips').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(P.kinds.has(b.dataset.k))));
+  $('fuelPick').hidden = !(P.kinds.has('fuel') && PRICE_HELPER_URL);
+  $('fuelType').value = P.fuel;
 }
+$('fuelType').addEventListener('change', () => {
+  P.fuel = $('fuelType').value; store.set('fuelType', P.fuel);
+  markCheapest(P.results); renderPois();
+});
 $('poiChips').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const k = b.dataset.k;

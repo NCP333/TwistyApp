@@ -259,3 +259,17 @@ body.riding .panel, body.riding .topbar, body.riding .fabs { display: none; }
 
 /* Night map: invert the street tiles */
 #map.night .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.9) saturate(.6); }
+
+/* Live fuel prices */
+.fuel-pick { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 13px; color: var(--muted); }
+.fuel-pick select { flex: 1; font: 500 14px var(--body); color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+.poi-name small.cheap { color: #15803d; font-weight: 600; }
+.price-mk { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px 0 6px; border-radius: 13px; background: #334155; color: #fff; border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,.35); font: 700 13px/1 var(--display); white-space: nowrap; }
+.price-mk svg { width: 13px; height: 13px; }
+.price-mk.best { background: #15803d; }
+.price-mk.on { box-shadow: 0 0 0 3px #ffd34d, 0 2px 6px rgba(0,0,0,.35); }
+.pp-prices { border-collapse: collapse; font-size: 13px; color: #102022; }
+.pp-prices td { padding: 2px 10px 2px 0; }
+.pp-prices tr.mine td { font-weight: 700; }
+.pp-prices .pp-age { color: #5b6c6f; font-size: 11px; }
+.pp-src { display: block; color: #5b6c6f; font-size: 10px; }

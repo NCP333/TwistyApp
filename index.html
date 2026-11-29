@@ -162,6 +162,14 @@
         <button data-k="fuel">Fuel</button>
         <button data-k="lists">My lists</button>
       </div>
+      <label class="fuel-pick" id="fuelPick" hidden>My fuel
+        <select id="fuelType">
+          <option value="E10">Unleaded (E10)</option>
+          <option value="E5">Super unleaded (E5)</option>
+          <option value="B7_STANDARD">Diesel</option>
+          <option value="B7_PREMIUM">Premium diesel</option>
+        </select>
+      </label>
       <div class="poi-go">
         <button id="poiFind" class="ghost strong" type="button">Find in this area</button>
         <a id="poiGoogle" class="ghost" href="https://www.google.com/maps/search/motorcycle+cafe" target="_blank" rel="noopener">Search Google Maps</a>
@@ -178,7 +186,7 @@
 
     <div class="foot">
       <button id="unitBtn" class="link" type="button">Units: km</button>
-      <span class="muted">Routing by Valhalla on FOSSGIS servers · Maps © OpenStreetMap, OpenTopoMap, Esri · Cafés from OpenStreetMap via Overpass · Map data © OpenStreetMap contributors</span>
+      <span class="muted">Routing by Valhalla on FOSSGIS servers · Maps © OpenStreetMap, OpenTopoMap, Esri · Cafés from OpenStreetMap via Overpass · Fuel prices from Fuel Finder, GOV.UK (Open Government Licence v3.0) · Map data © OpenStreetMap contributors</span>
     </div>
   </div>
 </section>
