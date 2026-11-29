@@ -124,12 +124,13 @@ async function findPois() {
       for (const e of j.elements || []) {
         const t = e.tags || {};
         const lat = e.lat ?? e.center?.lat, lng = e.lon ?? e.center?.lon;
-        if (lat == null || !t.name) continue;
+        const nm = t.name || (t.amenity === 'fuel' ? (t.brand || t.operator) : null);
+        if (lat == null || !nm) continue;
         const kind = classify(t);
         if (!kind || (!kinds.has(kind) && !(kind === 'biker' && kinds.has('cafe')) && !(kind === 'cycling' && kinds.has('cafe')))) continue;
-        const key = t.name.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
+        const key = nm.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
         if (seen.has(key)) continue; seen.add(key);
-        out.push({ id: e.type + e.id, name: t.name, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
+        out.push({ id: e.type + e.id, name: t.amenity === 'fuel' && t.brand && !nm.toLowerCase().includes(t.brand.toLowerCase()) ? `${t.brand} · ${nm}` : nm, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
       }
     }
     if (kinds.has('lists')) {
@@ -179,7 +180,7 @@ function poiPopup(p) {
   box.append(isOnRoute(p)
     ? el('button', { class: 'alt', text: 'Remove from route', onclick: () => { map.closePopup(); removePoiFromRoute(p); } })
     : el('button', { text: S.cands[S.sel] ? 'Add to route' : 'Ride here', onclick: () => { map.closePopup(); addPoiToRoute(p); } }));
-  box.append(el('a', { class: 'pp-link', href: gmPlaceUrl(p), target: '_blank', rel: 'noopener', text: 'Open in Google Maps' }));
+  box.append(el('a', { class: 'pp-link', href: gmPlaceUrl(p), target: '_blank', rel: 'noopener', text: p.kind === 'fuel' ? 'See live prices on Google Maps' : 'Open in Google Maps' }));
   if (p.web && /^https?:\/\//.test(p.web)) box.append(el('a', { class: 'pp-link', href: p.web, target: '_blank', rel: 'noopener', text: 'Website' }));
   return box;
 }
@@ -275,11 +276,12 @@ function gmapsLinks(c) {
   c.locs.forEach((l, k) => { if (k > 0 && k < c.locs.length - 1 && l.type !== 'through') pts.push({ i: idx[k], p: [l.lat, l.lng], must: true }); });
   // shaping points keep Google on our roads; nudge each onto the twistiest bit nearby
   // ~one shaping point every 10–15 km: fits a 130 km ride in one link, splits longer rides into parts
-  const spacing = Math.max(10000, Math.min(15000, D / (GM_MAX_WAYPOINTS + 1)));
+  // short loops still need a few points, or Google sees start = end and plans nothing
+  const spacing = Math.max(Math.min(10000, D / 4), Math.min(15000, D / (GM_MAX_WAYPOINTS + 1)));
   for (let d = spacing; d < D - spacing * 0.5; d += spacing) {
     const i0 = Math.round(d / STEP); let bi = i0, bs = -Infinity;
     for (let j = Math.max(1, i0 - 50); j <= Math.min(m - 2, i0 + 50); j++) { const sc = c.cls[j] * 10 - Math.abs(j - i0) / 10; if (sc > bs) { bs = sc; bi = j; } }
-    if (!pts.some((q) => Math.abs(q.i - bi) * STEP < 3000)) pts.push({ i: bi, p: s[bi] });
+    if (!pts.some((q) => Math.abs(q.i - bi) * STEP < Math.min(3000, spacing * 0.5))) pts.push({ i: bi, p: s[bi] });
   }
   pts.sort((a, b) => a.i - b.i);
   const Q = [{ i: 0, p: [c.locs[0].lat, c.locs[0].lng] }, ...pts, { i: m - 1, p: [c.locs.at(-1).lat, c.locs.at(-1).lng] }];

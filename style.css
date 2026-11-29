@@ -256,3 +256,6 @@ body.riding .panel, body.riding .topbar, body.riding .fabs { display: none; }
 .poi-mk.on { box-shadow: 0 0 0 3px #ffd34d, 0 2px 6px rgba(0,0,0,.35); }
 .pp-sub { display: block; color: #5b6c6f; font-size: 12px; }
 .pp-link { color: #0a8a85; font-weight: 600; text-decoration: none; padding: 2px 0; }
+
+/* Night map: invert the street tiles */
+#map.night .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.9) saturate(.6); }

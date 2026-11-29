@@ -18,11 +18,11 @@ const CURVY = {
 
 const LANGS = ['en-US','en-GB','de-DE','fr-FR','it-IT','es-ES','ca-ES','nl-NL','pt-PT','pt-BR','pl-PL','cs-CZ','sk-SK','sl-SI','hu-HU','sv-SE','da-DK','nb-NO','fi-FI','ru-RU','uk-UA','el-GR','tr-TR','ja-JP','hi-IN'];
 
-const TILES = [
-  { name: 'Voyager', url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', attr: '© OpenStreetMap contributors © CARTO', sub: 'abcd', max: 20 },
+const TILES = [   // all keyless; "Night" is the street map with its colours inverted
+  { name: 'Street', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '© OpenStreetMap contributors', max: 19 },
   { name: 'Terrain', url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', attr: '© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)', sub: 'abc', max: 17 },
-  { name: 'Night', url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', attr: '© OpenStreetMap contributors © CARTO', sub: 'abcd', max: 20 },
-  { name: 'OSM', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '© OpenStreetMap contributors', sub: '', max: 19 },
+  { name: 'Night', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '© OpenStreetMap contributors', max: 19, night: true },
+  { name: 'Satellite', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attr: 'Imagery © Esri, Maxar, Earthstar Geographics', max: 19 },
 ];
 
 /* ---------- storage helpers ---------- */
@@ -105,6 +105,14 @@ function encode(coords, prec = 6) {
 
 /* ---------- formatting ---------- */
 const KM_PER_MI = 1.609344;
+// Ride-length slider runs 0–100 on a log scale from 5 miles (8 km) to 400 km, so short loops get fine steps
+const D_MIN = 8.05, D_MAX = 400;
+function sliderToKm(v) {
+  const raw = D_MIN * Math.pow(D_MAX / D_MIN, v / 100);
+  if (S.units === 'mi') { const mi = raw / KM_PER_MI, st = mi < 20 ? 1 : mi < 60 ? 5 : 10; return Math.round(mi / st) * st * KM_PER_MI; }
+  const st = raw < 30 ? 1 : raw < 100 ? 5 : 10; return Math.round(raw / st) * st;
+}
+function kmToSlider(km) { return Math.round(100 * Math.log(Math.max(D_MIN, km) / D_MIN) / Math.log(D_MAX / D_MIN)); }
 function fmtDist(m, short = false) {
   if (S.units === 'mi') {
     const mi = m / 1609.344;
@@ -133,14 +141,15 @@ function status(msg) { $('status').textContent = msg || ''; }
 const lastView = store.get('view', { lat: 46.53, lng: 10.45, z: 9 }); // Stelvio area until we know where you are
 const map = L.map('map', { zoomControl: false, attributionControl: true, worldCopyJump: true }).setView([lastView.lat, lastView.lng], lastView.z);
 L.control.zoom({ position: 'bottomright' }).addTo(map);
-let tileIdx = store.get('tiles', matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0);
+let tileIdx = store.get('tiles2', matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0);
 let tileLayer;
 function setTiles(i) {
   tileIdx = (i + TILES.length) % TILES.length;
   const t = TILES[tileIdx];
   if (tileLayer) map.removeLayer(tileLayer);
-  tileLayer = L.tileLayer(t.url, { attribution: t.attr, subdomains: t.sub || 'abc', maxZoom: t.max, detectRetina: false }).addTo(map);
-  store.set('tiles', tileIdx);
+  tileLayer = L.tileLayer(t.url, { attribution: t.attr, subdomains: t.sub || 'abc', maxZoom: t.max, detectRetina: false, crossOrigin: false }).addTo(map);
+  store.set('tiles2', tileIdx);
+  document.getElementById('map').classList.toggle('night', !!t.night);
 }
 setTiles(tileIdx);
 map.on('moveend', () => { const c = map.getCenter(); store.set('view', { lat: c.lat, lng: c.lng, z: map.getZoom() }); });
@@ -524,7 +533,7 @@ async function planLoop(count = 4, append = false) {
       status(`Scouting loop ${n + 1} of ${count}…`);
       const wps = loopWaypoints(start, target, S.dir, lvl.loopPts, k);
       const mk = (type) => [{ ...start, type: 'break' }, ...wps.map((p) => ({ ...p, type })), { ...start, type: 'break' }];
-      let j, locs = mk('through');
+      let j, locs = mk(target < 25000 ? 'break' : 'through');   // short loops: let waypoints snap to any road
       try { j = await valhalla(buildReq(locs), ctl.signal); }
       catch (e) {
         if (e.name === 'AbortError') throw e;
@@ -824,8 +833,10 @@ function updateGo() {
 }
 function syncControls() {
   document.querySelectorAll('#curvySeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.c === S.curvy)));
-  $('dist').value = S.distKm;
-  $('distOut').textContent = S.units === 'mi' ? Math.round(S.distKm / KM_PER_MI) + ' mi' : S.distKm + ' km';
+  $('dist').value = kmToSlider(S.distKm);
+  $('distOut').textContent = S.units === 'mi' ? Math.round(S.distKm / KM_PER_MI) + ' mi' : Math.round(S.distKm) + ' km';
+  const tk = document.querySelectorAll('.ticks span');
+  [0, 33, 67, 100].forEach((v, i) => { const km = sliderToKm(v); if (tk[i]) tk[i].textContent = S.units === 'mi' ? Math.round(km / KM_PER_MI) + ' mi' : Math.round(km) + ' km'; });
   $('unitBtn').textContent = 'Units: ' + (S.units === 'mi' ? 'miles' : 'km');
   $('avTolls').checked = S.avoid.tolls; $('avFerries').checked = S.avoid.ferries; $('avUnpaved').checked = S.avoid.unpaved;
 }
@@ -840,7 +851,7 @@ $('curvySeg').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   S.curvy = b.dataset.c; store.set('curvy', S.curvy); syncControls();
 });
-$('dist').addEventListener('input', () => { S.distKm = Number($('dist').value); store.set('distKm', S.distKm); syncControls(); });
+$('dist').addEventListener('input', () => { S.distKm = sliderToKm(Number($('dist').value)); store.set('distKm', S.distKm); syncControls(); });
 for (const [id, key] of [['avTolls', 'tolls'], ['avFerries', 'ferries'], ['avUnpaved', 'unpaved']]) {
   $(id).addEventListener('change', () => { S.avoid[key] = $(id).checked; store.set('avoid', S.avoid); });
 }
