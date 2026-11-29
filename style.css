@@ -273,3 +273,8 @@ body.riding .panel, body.riding .topbar, body.riding .fabs { display: none; }
 .pp-prices tr.mine td { font-weight: 700; }
 .pp-prices .pp-age { color: #5b6c6f; font-size: 11px; }
 .pp-src { display: block; color: #5b6c6f; font-size: 10px; }
+
+/* Round trip mode switch */
+.seg.two { grid-template-columns: 1fr 1fr; }
+.cand small.via { color: var(--ink); font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#coffeeOpts { margin-top: 2px; }

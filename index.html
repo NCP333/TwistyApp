@@ -55,6 +55,19 @@
   <div class="scroll">
     <div class="pane" id="pane-loop">
       <div class="field">
+        <div class="seg two" id="loopMode" role="radiogroup" aria-label="Type of round trip">
+          <button data-m="ride"><b>Just ride</b><small>a circular loop</small></button>
+          <button data-m="coffee"><b>Coffee run</b><small>loop via a café</small></button>
+        </div>
+        <p class="hint" id="loopHint"></p>
+        <div class="chips" id="coffeeOpts" hidden>
+          <span id="coffeeKind" class="chips" role="radiogroup" aria-label="Café type">
+            <button data-k="biker">Biker &amp; cycle cafés</button>
+            <button data-k="any">Any café</button>
+          </span>
+        </div>
+      </div>
+      <div class="field">
         <div class="label">Start</div>
         <div class="startrow">
           <span class="pin s">S</span>

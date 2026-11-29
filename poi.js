@@ -87,21 +87,60 @@ function routeBoxes(samples, padM) {
   return boxes;
 }
 
-function overpassQuery(area, kinds) {
+// Direct Overpass query (used for fuel when there's no helper, and as a fallback for cafés)
+function overpassQuery(boxes, kinds) {
   const bb = (b) => `(${b.map((v) => v.toFixed(4)).join(',')})`;
-  const boxes = (pad) => area.route ? routeBoxes(area.route.samples, pad) : [area.bbox];
-  const eat = '["amenity"~"^(cafe|restaurant|biergarten|pub|fast_food)$"]';
+  const eat = '["amenity"~"^(restaurant|pub|biergarten|fast_food)$"]';
   const q = [];
-  if (kinds.has('biker')) {
-    for (const b of boxes(POI_KINDS.biker.radius)) {
-      q.push(`nwr${eat}["motorcycle_friendly"]${bb(b)};`);
-      q.push(`nwr${eat}["name"~"${BIKER_WORDS}|${CYCLE_WORDS}",i]${bb(b)};`);
-    }
+  for (const b of boxes) {
+    if (kinds.has('cafe')) q.push(`nwr["amenity"="cafe"]${bb(b)};`);
+    else if (kinds.has('biker') || kinds.has('cycling')) q.push(`nwr["amenity"="cafe"]["name"~"${BIKER_WORDS}|${CYCLE_WORDS}",i]${bb(b)};`);
+    if (kinds.has('biker') || kinds.has('cycling') || kinds.has('cafe')) { q.push(`nwr${eat}["name"~"${BIKER_WORDS}|${CYCLE_WORDS}",i]${bb(b)};`); q.push(`nwr${eat}["motorcycle_friendly"]${bb(b)};`); }
+    if (kinds.has('fuel')) q.push(`nwr["amenity"="fuel"]${bb(b)};`);
   }
-  if (kinds.has('cafe')) for (const b of boxes(POI_KINDS.cafe.radius)) q.push(`nwr["amenity"="cafe"]${bb(b)};`);
-  if (kinds.has('fuel') && !PRICE_HELPER_URL) for (const b of boxes(POI_KINDS.fuel.radius)) q.push(`nwr["amenity"="fuel"]${bb(b)};`);
   if (!q.length) return null;
   return `[out:json][timeout:30];(${q.join('')});out center tags 1500;`;
+}
+function fromOverpass(j, kinds) {
+  const out = [], seen = new Set();
+  for (const e of j.elements || []) {
+    const t = e.tags || {};
+    const lat = e.lat ?? e.center?.lat, lng = e.lon ?? e.center?.lon;
+    const nm = t.name || (t.amenity === 'fuel' ? (t.brand || t.operator) : null);
+    if (lat == null || !nm) continue;
+    const kind = classify(t);
+    if (!kind || !kinds.has(kind)) continue;
+    const key = nm.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
+    if (seen.has(key)) continue; seen.add(key);
+    out.push({ id: e.type + e.id, name: t.amenity === 'fuel' && t.brand && !nm.toLowerCase().includes(t.brand.toLowerCase()) ? `${t.brand} · ${nm}` : nm, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
+  }
+  return out;
+}
+
+/* Cafés in the given boxes. Kinds: any of 'biker', 'cycling', 'cafe'.
+   Uses the Twisty helper's café cache (fast); falls back to Overpass directly. */
+async function fetchCafeList(boxes, kinds, signal, say = () => {}) {
+  const ks = new Set(kinds);
+  if (PRICE_HELPER_URL) {
+    try {
+      let j, tries = 0;
+      do {
+        const r = await fetch(PRICE_HELPER_URL.replace(/\/$/, '') + '/cafes', { method: 'POST', signal, headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ bboxes: boxes.map((b) => b.map((v) => +v.toFixed(4))), kinds: [...ks] }) });
+        j = await r.json().catch(() => null);
+        if (!r.ok || !j) throw new Error(j?.error || `Café search failed (${r.status}).`);
+        if (!j.complete) say('Loading cafés for this area for the first time…');
+        tries++;
+      } while (!j.complete && !j.warning && tries < 8);
+      return (j.cafes || []).map((c) => ({ id: 'osm' + c.id, name: c.name, lat: c.lat, lng: c.lng, kind: c.kind, hours: c.hours || undefined, web: c.web || undefined, src: 'OpenStreetMap' }));
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      if (/too big/i.test(e.message)) throw e;
+      say('The café helper is unavailable, trying the public café servers…');
+    }
+  }
+  const q = overpassQuery(boxes, ks);
+  return q ? fromOverpass(await overpass(q, signal), ks) : [];
 }
 
 async function overpass(query, signal) {
@@ -146,23 +185,17 @@ async function findPois() {
   const out = [];
   $('poiFind').disabled = true;
   try {
-    const q = overpassQuery(area, kinds);
-    if (q) {
-      poiStatus(area.route ? 'Searching along your route…' : 'Searching this area…');
-      const j = await overpass(q, P.ctl.signal);
-      const seen = new Set();
-      for (const e of j.elements || []) {
-        const t = e.tags || {};
-        const lat = e.lat ?? e.center?.lat, lng = e.lon ?? e.center?.lon;
-        const nm = t.name || (t.amenity === 'fuel' ? (t.brand || t.operator) : null);
-        if (lat == null || !nm) continue;
-        const kind = classify(t);
-        const chip = kind === 'cycling' ? 'biker' : kind;
-        if (!kind || (!kinds.has(chip) && !((kind === 'biker' || kind === 'cycling') && kinds.has('cafe')))) continue;
-        const key = nm.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
-        if (seen.has(key)) continue; seen.add(key);
-        out.push({ id: e.type + e.id, name: t.amenity === 'fuel' && t.brand && !nm.toLowerCase().includes(t.brand.toLowerCase()) ? `${t.brand} · ${nm}` : nm, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
-      }
+    const boxes = area.route ? routeBoxes(area.route.samples, POI_KINDS.biker.radius) : [area.bbox];
+    const ck = new Set();
+    if (kinds.has('biker')) { ck.add('biker'); ck.add('cycling'); }
+    if (kinds.has('cafe')) { ck.add('biker'); ck.add('cycling'); ck.add('cafe'); }
+    if (ck.size) {
+      poiStatus(area.route ? 'Searching for cafés along your route…' : 'Searching for cafés here…');
+      out.push(...await fetchCafeList(boxes, [...ck], P.ctl.signal, poiStatus));
+    }
+    if (kinds.has('fuel') && !PRICE_HELPER_URL) {
+      const q = overpassQuery(area.route ? routeBoxes(area.route.samples, POI_KINDS.fuel.radius) : [area.bbox], new Set(['fuel']));
+      out.push(...fromOverpass(await overpass(q, P.ctl.signal), new Set(['fuel'])));
     }
     if (kinds.has('fuel') && PRICE_HELPER_URL) {
       poiStatus('Getting live fuel prices…');
@@ -352,18 +385,30 @@ function renderRouteStops(c) {
 
 /* ---------- Google Maps export ---------- */
 function gmapsLinks(c) {
-  const s = c.samples, m = s.length, D = c.total;
+  const s = c.samples, m = s.length, D = c.total, n = c.coords.length;
   const idx = locIndices(c);
   const pts = [];
   c.locs.forEach((l, k) => { if (k > 0 && k < c.locs.length - 1 && l.type !== 'through') pts.push({ i: idx[k], p: [l.lat, l.lng], must: true }); });
-  // shaping points keep Google on our roads; nudge each onto the twistiest bit nearby
-  // ~one shaping point every 10–15 km: fits a 130 km ride in one link, splits longer rides into parts
-  // short loops still need a few points, or Google sees start = end and plans nothing
-  const spacing = Math.max(Math.min(10000, D / 4), Math.min(15000, D / (GM_MAX_WAYPOINTS + 1)));
-  for (let d = spacing; d < D - spacing * 0.5; d += spacing) {
-    const i0 = Math.round(d / STEP); let bi = i0, bs = -Infinity;
-    for (let j = Math.max(1, i0 - 50); j <= Math.min(m - 2, i0 + 50); j++) { const sc = c.cls[j] * 10 - Math.abs(j - i0) / 10; if (sc > bs) { bs = sc; bi = j; } }
-    if (!pts.some((q) => Math.abs(q.i - bi) * STEP < Math.min(3000, spacing * 0.5))) pts.push({ i: bi, p: s[bi] });
+  // Google plans its own roads between stops, and a stop in the middle of a road can be reached from either
+  // direction (hence U-turns). So each stop sits a short way past a turn, on the road the route turns onto:
+  // Google then has to make that same turn, in the same direction.
+  const anchors = [];
+  for (let k = 1; k < c.mans.length - 1; k++) {
+    const mn = c.mans[k];
+    if ((mn.type >= 4 && mn.type <= 6) || mn.type === 26) continue;            // arrivals, roundabout entries
+    const d0 = c.cum[Math.min(mn.idx, n - 1)], d1 = c.cum[Math.min(c.mans[k + 1].idx, n - 1)], seg = d1 - d0;
+    if (seg < 300) continue;
+    const i = Math.min(m - 2, Math.round((d0 + Math.min(450, seg * 0.35)) / STEP));
+    anchors.push({ i, p: s[i], score: seg });
+  }
+  // one anchor per equal slice of the ride: the turn onto the longest stretch in that slice
+  const want = Math.max(c.kind === 'loop' ? 3 : 1, Math.ceil(D / 10000));
+  for (let q = 0; q < want; q++) {
+    const a = (q / want) * m, b = ((q + 1) / want) * m;
+    if (pts.some((x) => x.must && x.i >= a && x.i < b)) continue;
+    let best = anchors.filter((x) => x.i >= a && x.i < b && x.i > m * 0.03 && x.i < m * 0.97).sort((x, y) => y.score - x.score)[0];
+    if (!best) { const i = Math.min(m - 2, Math.round((a + b) / 2)); best = { i, p: s[i] }; }
+    if (!pts.some((x) => Math.abs(x.i - best.i) * STEP < 1500)) pts.push(best);
   }
   pts.sort((a, b) => a.i - b.i);
   const Q = [{ i: 0, p: [c.locs[0].lat, c.locs[0].lng] }, ...pts, { i: m - 1, p: [c.locs.at(-1).lat, c.locs.at(-1).lng] }];
@@ -386,13 +431,13 @@ function renderGmaps(c) {
   const links = gmapsLinks(c);
   if (links.length === 1) { a.href = links[0].url; a.dataset.multi = ''; return; }
   a.href = '#'; a.dataset.multi = '1';
-  box.append(el('p', { class: 'hint', text: `Google Maps takes ${GM_MAX_WAYPOINTS} stops per route, so this ride is split into ${links.length} parts. Open part 1 now and the next part when you reach its end.` }));
+  box.append(el('p', { class: 'hint', text: `Google Maps takes ${GM_MAX_WAYPOINTS} stops per route, so this ride is split into ${links.length} parts. Open part 1 now and the next part when you reach its end. Tick “Avoid motorways” in Google's route options.` }));
   links.forEach((l, i) => box.append(el('a', { class: 'ghost gm-part', href: l.url, target: '_blank', rel: 'noopener' },
     el('b', { text: `Part ${i + 1}` }), el('span', { class: 'num muted', text: `${fmtDist(l.from)} → ${fmtDist(l.to)}` }))));
 }
 $('btnGmaps').addEventListener('click', (e) => {
   if ($('btnGmaps').dataset.multi) { e.preventDefault(); $('gmParts').hidden = !$('gmParts').hidden; }
-  else toast('Tip: in Google Maps, open route options and tick “Avoid highways”.', 5000);
+  else toast('In Google Maps, open route options and tick “Avoid motorways”. Google chooses its own roads between stops; for the exact route, use GPX in an app like OsmAnd, Kurviger or Calimoto.', 8000);
 });
 
 /* ---------- imported lists ---------- */

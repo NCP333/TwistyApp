@@ -1,6 +1,6 @@
 // Caches the app shell so Twisty opens instantly and works offline for saved routes' turn lists.
 // Map tiles and routing always go to the network.
-const CACHE = 'twisty-v7';
+const CACHE = 'twisty-v8';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'poi.js', 'lib/leaflet.js', 'lib/leaflet.css', 'icon.svg', 'manifest.webmanifest'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))); self.clients.claim(); });

@@ -3,6 +3,9 @@
  * Fuel Finder data (GOV.UK) in a D1 database and answers Twisty's
  * "which stations are near this route, and what do they charge?" questions.
  *
+ * It also keeps a 30-day cache of cafés from OpenStreetMap (via Overpass), fetched
+ * lazily in 0.25° tiles, so Twisty's café searches are a quick database lookup.
+ *
  * Bindings (set in the Cloudflare dashboard):
  *   DB                — D1 database
  *   FF_CLIENT_ID      — secret: Fuel Finder client ID
@@ -27,6 +30,9 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS stations_lat ON stations (lat)`,
   `CREATE TABLE IF NOT EXISTS prices (id TEXT, fuel TEXT, price REAL, updated TEXT, PRIMARY KEY (id, fuel))`,
   `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
+  `CREATE TABLE IF NOT EXISTS cafes (id TEXT PRIMARY KEY, name TEXT, lat REAL, lng REAL, kind TEXT, amenity TEXT, hours TEXT, web TEXT, tile TEXT)`,
+  `CREATE INDEX IF NOT EXISTS cafes_lat ON cafes (lat)`,
+  `CREATE TABLE IF NOT EXISTS cafe_tiles (tile TEXT PRIMARY KEY, fetched INTEGER)`,
 ];
 
 /* ---------------- helpers ---------------- */
@@ -276,6 +282,96 @@ async function query(env, body) {
 }
 function safeJson(s, d) { try { return s ? JSON.parse(s) : d; } catch { return d; } }
 
+/* ---------------- cafés (OpenStreetMap via Overpass, cached in D1) ---------------- */
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const TILE = 0.25;                       // degrees (~28 km × 17 km in the UK)
+const CAFE_TTL = 30 * 24 * 3600 * 1000;  // cafés change slowly
+const TILE_BUDGET = 10;                  // tiles fetched from Overpass per request
+const BIKER_WORDS = 'biker|bikers|moto|motorrad|motorcycl|motorbike|rider|harley|ducati|triumph|ace caf|petrolhead|pit ?stop|bike ?(&|and|n) ?brew|bikes? ?(&|and|n) ?(coffee|breakfast)|trucker|transport caf';
+const CYCLE_WORDS = 'bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|cadence|domestique|saddle|chainring';
+const RX_BIKER = new RegExp(BIKER_WORDS, 'i'), RX_CYCLE = new RegExp(CYCLE_WORDS, 'i');
+
+const tileKey = (la, lo) => `${(Math.floor(la / TILE) * TILE).toFixed(2)}_${(Math.floor(lo / TILE) * TILE).toFixed(2)}`;
+function tilesFor(b) {
+  const out = [];
+  for (let la = Math.floor(b[0] / TILE) * TILE; la < b[2]; la += TILE)
+    for (let lo = Math.floor(b[1] / TILE) * TILE; lo < b[3]; lo += TILE) out.push(tileKey(la + 1e-9, lo + 1e-9));
+  return out;
+}
+
+function classifyCafe(amenity, name, mf) {
+  if (mf && mf !== 'no') return 'biker';
+  if (RX_BIKER.test(name)) return 'biker';
+  if (RX_CYCLE.test(name)) return 'cycling';
+  return amenity === 'cafe' ? 'cafe' : null;
+}
+
+async function fetchTile(tile) {
+  const [la, lo] = tile.split('_').map(Number);
+  const bb = `(${la.toFixed(2)},${lo.toFixed(2)},${(la + TILE).toFixed(2)},${(lo + TILE).toFixed(2)})`;
+  const eat = '["amenity"~"^(restaurant|pub|biergarten|fast_food)$"]';
+  const q = `[out:csv(::type,::id,::lat,::lon,amenity,name,motorcycle_friendly,opening_hours,website;false)][timeout:25];` +
+    `(nwr["amenity"="cafe"]${bb};nwr${eat}["name"~"${BIKER_WORDS}|${CYCLE_WORDS}",i]${bb};nwr${eat}["motorcycle_friendly"]${bb};);out center;`;
+  let lastErr;
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Twisty route planner (personal use)' } });
+      if (!r.ok) { lastErr = new Error(`Overpass ${r.status}`); continue; }
+      const text = await r.text();
+      if (/^\s*</.test(text)) { lastErr = new Error('Overpass returned an error page'); continue; }
+      const rows = [];
+      for (const line of text.split('\n')) {
+        const f = line.split('\t');
+        if (f.length < 6) continue;
+        const lat = Number(f[2]), lng = Number(f[3]), name = (f[5] || '').trim();
+        if (!name || !isFinite(lat) || !isFinite(lng)) continue;
+        const kind = classifyCafe(f[4], name, f[6]);
+        if (!kind) continue;
+        const web = /^https?:\/\//.test(f[8] || '') ? f[8].trim() : '';
+        rows.push([f[0][0] + f[1], name.slice(0, 120), lat, lng, kind, f[4], (f[7] || '').slice(0, 200), web.slice(0, 300), tileKey(lat, lng)]);
+      }
+      return rows;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('Overpass unavailable');
+}
+
+async function saveTile(db, tile, rows) {
+  await db.prepare('DELETE FROM cafes WHERE tile = ?').bind(tile).run();
+  for (let i = 0; i < rows.length; i += 2000) {
+    await db.prepare(`INSERT OR REPLACE INTO cafes (id, name, lat, lng, kind, amenity, hours, web, tile)
+      SELECT ${[...Array(9).keys()].map((i) => `json_extract(value, '$[${i}]')`).join(', ')} FROM json_each(?)`).bind(JSON.stringify(rows.slice(i, i + 2000))).run();
+  }
+  await db.prepare('INSERT INTO cafe_tiles (tile, fetched) VALUES (?, ?) ON CONFLICT(tile) DO UPDATE SET fetched = excluded.fetched').bind(tile, now()).run();
+}
+
+async function cafes(env, body) {
+  const db = env.DB;
+  const boxes = (Array.isArray(body.bboxes) ? body.bboxes : body.bbox ? [body.bbox] : [])
+    .map((b) => (Array.isArray(b) ? b.map(Number) : null)).filter((b) => b && b.length === 4 && b.every(isFinite)).slice(0, 80);
+  if (!boxes.length) throw new HttpError(400, 'Send "bboxes": a list of [south, west, north, east].');
+  const need = [...new Set(boxes.flatMap(tilesFor))];
+  if (need.length > 120) throw new HttpError(400, 'That area is too big. Zoom in or use a shorter route.');
+
+  const { results: have } = await db.prepare('SELECT tile, fetched FROM cafe_tiles WHERE tile IN (SELECT value FROM json_each(?))').bind(JSON.stringify(need)).all();
+  const fresh = new Map(have.map((r) => [r.tile, r.fetched]));
+  const missing = need.filter((t) => !(now() - (fresh.get(t) || 0) < CAFE_TTL));
+  let loaded = 0, warning = null;
+  for (const t of missing.slice(0, TILE_BUDGET)) {
+    try { await saveTile(db, t, await fetchTile(t)); loaded++; }
+    catch (e) { warning = 'Some café data could not be loaded right now: ' + e.message; break; }
+  }
+
+  // one query over the union of the boxes
+  const s = Math.min(...boxes.map((b) => b[0])), w = Math.min(...boxes.map((b) => b[1])), n = Math.max(...boxes.map((b) => b[2])), e = Math.max(...boxes.map((b) => b[3]));
+  const { results } = await db.prepare('SELECT id, name, lat, lng, kind, amenity, hours, web FROM cafes WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ? LIMIT 20000').bind(s, n, w, e).all();
+  const kinds = new Set(Array.isArray(body.kinds) && body.kinds.length ? body.kinds : ['biker', 'cycling', 'cafe']);
+  const inBox = (r) => boxes.some((b) => r.lat >= b[0] && r.lat <= b[2] && r.lng >= b[1] && r.lng <= b[3]);
+  const list = results.filter((r) => kinds.has(r.kind) && inBox(r)).slice(0, 3000);
+  return { cafes: list, complete: missing.length <= loaded, tiles_left: Math.max(0, missing.length - loaded), warning };
+}
+
 /* ---------------- HTTP ---------------- */
 function cors(req, env) {
   const allowed = (env.ALLOWED_ORIGINS || 'https://ncp333.github.io').split(',').map((s) => s.trim());
@@ -323,6 +419,11 @@ export default {
           warning: syncError,
           source: 'Fuel Finder, GOV.UK (Open Government Licence v3.0)',
         }, 200, h);
+      }
+      if (url.pathname === '/cafes') {
+        if (!h['Access-Control-Allow-Origin'] && req.headers.get('Origin')) throw new HttpError(403, 'This helper only answers Twisty.');
+        const body = await req.json().catch(() => ({}));
+        return json({ ...(await cafes(env, body)), source: 'Cafés © OpenStreetMap contributors' }, 200, h);
       }
       return json({ error: 'Not found' }, 404, h);
     } catch (e) {

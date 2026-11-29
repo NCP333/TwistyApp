@@ -42,6 +42,8 @@ const S = {
   me: null,              // {lat,lng}
   loopStart: null,       // {lat,lng,label}
   stops: [],             // A→B: [{lat,lng,label}]
+  loopMode: store.get('loopMode', 'ride'),      // 'ride' = just ride, 'coffee' = loop out to a café and back
+  coffeeKind: store.get('coffeeKind', 'biker'), // 'biker' = biker & cycle cafés, 'any' = any café
   cands: [],
   sel: -1,
   busy: null,            // AbortController
@@ -463,6 +465,7 @@ function renderResults() {
     cands.append(el('button', { class: 'cand', 'aria-pressed': String(i === S.sel), onclick: () => select(i) },
       i === best && S.cands.length > 1 ? el('span', { class: 'best', text: 'Best pick' }) : null,
       el('b', { class: 'num', text: fmtDist(o.total) }),
+      o.label ? el('small', { class: 'via', text: 'via ' + o.label }) : null,
       el('small', { text: `${fmtTime(o.time)} · score ${o.score}` })));
   });
   $('cands').parentElement.querySelector('.label').hidden = S.cands.length < 2;
@@ -552,6 +555,11 @@ function findSpurs(samples, total) {
   for (const r of raw) { const last = out[out.length - 1]; if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else out.push([...r]); }
   return out;
 }
+// Spurs that lead to a stop you chose (e.g. a café down a side road) are fine
+function loopSpurs(c) {
+  const prot = c.locs.filter((l) => l.poi).map((l) => nearestFine(c.samples, l.lat, l.lng).i);
+  return findSpurs(c.samples, c.total).filter(([a, b]) => !prot.some((i) => i >= a - 5 && i <= b + 5));
+}
 function spurLength(c) { return (c.spurs || []).reduce((s, [a, b]) => s + (b - a) * STEP, 0); }
 
 // Re-plan a loop through points on its own path, minus the spurs, each with a direction of travel.
@@ -561,17 +569,104 @@ async function cleanLoop(c, start, signal) {
   const idx = []; for (let i = 0; i < keep.length; i++) if (keep[i]) idx.push(i);
   const n = Math.max(4, Math.min(10, Math.round(c.total / 9000)));
   const near = (i) => c.spurs.some(([a, b]) => Math.abs(i - a) < 10 || Math.abs(i - b) < 10);
+  const stops = c.locs.filter((l) => l.poi).map((l) => ({ ...l, _i: nearestFine(c.samples, l.lat, l.lng).i }));
   const pts = [];
   for (let k = 1; k <= n; k++) {
     let t = Math.round((k / (n + 1)) * (idx.length - 1));
     while (t < idx.length - 4 && near(idx[t])) t++;
     const i = idx[t], i2 = idx[Math.min(idx.length - 1, t + 3)];
-    if (i2 === i) continue;
-    pts.push({ lat: c.samples[i][0], lng: c.samples[i][1], type: 'through', heading: bearing(c.samples[i], c.samples[i2]) });
+    if (i2 === i || stops.some((s) => Math.abs(s._i - i) * STEP < 1000)) continue;
+    pts.push({ lat: c.samples[i][0], lng: c.samples[i][1], type: 'through', heading: bearing(c.samples[i], c.samples[i2]), _i: i });
   }
-  const locs = [{ ...start, type: 'break' }, ...pts, { ...start, type: 'break' }];
+  const mid = [...pts, ...stops].sort((x, y) => x._i - y._i).map(({ _i, ...l }) => l);
+  const locs = [{ ...start, type: 'break' }, ...mid, { ...start, type: 'break' }];
   const j = await valhalla(buildReq(locs), signal);
   return makeCand(j.trip, locs, 'loop');
+}
+
+/* ---------- coffee run: a loop out to a café and back ---------- */
+function coffeeLocs(start, cafe, minClass) {
+  const a = [start.lat, start.lng], b = [cafe.lat, cafe.lng];
+  const brg = bearing(a, b), d = hav(a, b), mid = destPoint(start, brg, d / 2), cw = Math.random() < 0.5 ? 1 : -1;
+  // out on one side of the start–café line, back on the other: roughly a circle with the café at the far side
+  const A = destPoint(mid, brg - 90 * cw, d * 0.42), B = destPoint(mid, brg + 90 * cw, d * 0.42);
+  return [{ ...start, type: 'break' }, { ...A, type: 'through', minClass }, { lat: cafe.lat, lng: cafe.lng, type: 'break', name: cafe.name, poi: true },
+    { ...B, type: 'through', minClass }, { ...start, type: 'break' }];
+}
+
+async function planCoffee() {
+  const start = S.loopStart;
+  if (!start) { toast('Choose a start first: use your location or tap the map.'); return; }
+  const ctl = begin();
+  clearRoute();
+  const target = S.distKm * 1000;
+  let k = store.get('coffeeK', 0.7);                 // café distance × π ÷ loop length, learned as you go
+  const r = (target * k) / Math.PI;                  // how far away the café should be
+  const minClass = target < 25000 ? 'unclassified' : 'tertiary';
+  try {
+    status(`Looking for cafés about ${fmtDist(r)} away…`);
+    const sq = (c, half) => { const dLat = half / 111000, dLng = half / (111000 * Math.cos(rad(c.lat))); return [c.lat - dLat, c.lng - dLng, c.lat + dLat, c.lng + dLng]; };
+    // near enough: one square around the start; further out: a ring of overlapping squares
+    const boxes = r < 25000 ? [sq(start, r * 1.8)] : Array.from({ length: 24 }, (_, i) => sq(destPoint(start, i * 15, r), Math.min(14000, r * 0.45)));
+    let list = await fetchCafeList(boxes, S.coffeeKind === 'biker' ? ['biker', 'cycling'] : ['biker', 'cycling', 'cafe'], ctl.signal, status);
+    const all = list;
+    let lo = 0.65, hi = 1.4;
+    const band = (c) => { const d = hav([start.lat, start.lng], [c.lat, c.lng]); return d > lo * r && d < hi * r; };
+    list = all.filter(band);
+    if (list.length < 2) { lo = 0.45; hi = 1.75; list = all.filter(band); }
+    let note = '';
+    if (S.coffeeKind === 'biker' && list.length < 2) {
+      const more = (await fetchCafeList(boxes, ['cafe'], ctl.signal, status)).filter(band);
+      if (more.length) { note = 'Few biker or cycle cafés out this way, so ordinary cafés are included.'; list = list.concat(more); }
+    }
+    const bonus = { biker: 3, cycling: 2, cafe: 0 };
+    for (const c of list) {
+      const d = hav([start.lat, start.lng], [c.lat, c.lng]);
+      c.brg = bearing([start.lat, start.lng], [c.lat, c.lng]);
+      c.sc = (bonus[c.kind] || 0) - 4 * Math.abs(d / r - 1) - (S.dir != null ? angDiff(c.brg, S.dir) / 45 : 0) + (c.hours ? 0.3 : 0);
+    }
+    list.sort((x, y) => y.sc - x.sc);
+    const picks = [];
+    for (const c of list) {
+      if (picks.length >= 3) break;
+      if (picks.some((p) => angDiff(p.brg, c.brg) < 40 || p.name === c.name)) continue;
+      picks.push(c);
+    }
+    if (!picks.length) { status(`No cafés found about ${fmtDist(r)} away. Try a different distance, or choose “Any café”.`); return; }
+
+    let ok = 0;
+    for (const [n, cafe] of picks.entries()) {
+      if (ctl.signal.aborted) break;
+      status(`Planning loop ${n + 1} of ${picks.length}: via ${cafe.name}…`);
+      let j, locs = coffeeLocs(start, cafe, minClass);
+      try { j = await valhalla(buildReq(locs), ctl.signal); }
+      catch (e) {
+        if (e.name === 'AbortError') throw e;
+        locs = coffeeLocs(start, cafe, 'residential');
+        try { j = await valhalla(buildReq(locs), ctl.signal); } catch (e2) { if (e2.name === 'AbortError') throw e2; continue; }
+      }
+      let c = makeCand(j.trip, locs, 'loop');
+      if (!c) continue;
+      c.spurs = loopSpurs(c);
+      if (c.spurs.length) {
+        try { const c2 = await cleanLoop(c, start, ctl.signal); if (c2) { c2.spurs = loopSpurs(c2); if (spurLength(c2) < spurLength(c) && c2.total > 0.6 * target) c = c2; } }
+        catch (e) { if (e.name === 'AbortError') throw e; }
+      }
+      const ratio = c.total / target;
+      k = Math.min(1.1, Math.max(0.35, k / Math.sqrt(ratio)));
+      c.label = cafe.name; c.cafeKind = cafe.kind;
+      c.rank = c.score * (1 - 0.9 * c.overlap) - 70 * Math.abs(ratio - 1) - 300 * (spurLength(c) / c.total) + 8 * (bonus[cafe.kind] || 0);
+      S.cands.push(c); ok++;
+      rankAndShow(ok === 1);
+    }
+    store.set('coffeeK', k);
+    // drop loops that still ride out and back, as long as a clean one exists
+    const isClean = (c) => spurLength(c) / c.total < 0.04;
+    if (S.cands.some(isClean) && S.cands.some((c) => !isClean(c))) { S.cands = S.cands.filter(isClean); rankAndShow(false); }
+    status(ok ? note : 'Could not plan a loop to those cafés. Try a different distance.');
+    if (ok) { fitRoute(); setHash(); }
+  } catch (e) { if (e.name !== 'AbortError') status(e.message); }
+  finally { end(ctl); }
 }
 
 async function planLoop(count = 4, append = false) {
@@ -602,12 +697,12 @@ async function planLoop(count = 4, append = false) {
       }
       let c = makeCand(j.trip, locs, 'loop');
       if (!c) { fail++; continue; }
-      c.spurs = findSpurs(c.samples, c.total);
+      c.spurs = loopSpurs(c);
       if (c.spurs.length) {
         status(`Smoothing loop ${n + 1}…`);
         try {
           const c2 = await cleanLoop(c, start, ctl.signal);
-          if (c2) { c2.spurs = findSpurs(c2.samples, c2.total); if (spurLength(c2) < spurLength(c) && c2.total > 0.6 * target) c = c2; }
+          if (c2) { c2.spurs = loopSpurs(c2); if (spurLength(c2) < spurLength(c) && c2.total > 0.6 * target) c = c2; }
         } catch (e) { if (e.name === 'AbortError') throw e; }
       }
       const ratio = c.total / target;
@@ -719,7 +814,7 @@ function readHash() {
 
 function routeName(c) {
   const d = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  const base = c.kind === 'loop' ? (S.loopStart?.label?.split(',')[0] || 'Loop') + ' loop' : `${S.stops[0]?.label?.split(',')[0] || 'A'} → ${S.stops.at(-1)?.label?.split(',')[0] || 'B'}`;
+  const base = c.kind === 'loop' ? (S.loopStart?.label?.split(',')[0] || 'Loop') + (c.label ? ` → ${c.label} loop` : ' loop') : `${S.stops[0]?.label?.split(',')[0] || 'A'} → ${S.stops.at(-1)?.label?.split(',')[0] || 'B'}`;
   return `${base} · ${fmtDist(c.total)} · ${d}`;
 }
 
@@ -908,8 +1003,28 @@ function switchTab(t) {
 function updateGo() {
   const b = $('go');
   if (S.busy) { b.textContent = 'Scouting…'; return; }
-  b.textContent = S.tab === 'ab' ? 'Plan route' : (S.cands.length && S.cands[0].kind === 'loop' ? 'Find more loops' : 'Find twisty loops');
+  if (S.tab === 'ab') { b.textContent = 'Plan route'; return; }
+  if (S.loopMode === 'coffee') { b.textContent = S.cands.length ? 'Try other cafés' : 'Find coffee loops'; return; }
+  b.textContent = S.cands.length && S.cands[0].kind === 'loop' ? 'Find more loops' : 'Find twisty loops';
 }
+function syncLoopMode() {
+  document.querySelectorAll('#loopMode button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.m === S.loopMode)));
+  document.querySelectorAll('#coffeeKind button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.k === S.coffeeKind)));
+  $('coffeeOpts').hidden = S.loopMode !== 'coffee';
+  $('loopHint').textContent = S.loopMode === 'coffee'
+    ? 'Twisty finds 2–3 cafés at the right distance and plans a circular loop through each one.'
+    : 'A circular ride that comes back to where you started.';
+  updateGo();
+}
+$('loopMode').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (S.loopMode !== b.dataset.m) { S.loopMode = b.dataset.m; store.set('loopMode', S.loopMode); clearRoute(); }
+  syncLoopMode();
+});
+$('coffeeKind').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  S.coffeeKind = b.dataset.k; store.set('coffeeKind', S.coffeeKind); syncLoopMode();
+});
 function syncControls() {
   document.querySelectorAll('#curvySeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.c === S.curvy)));
   $('dist').value = kmToSlider(S.distKm);
@@ -935,7 +1050,8 @@ for (const [id, key] of [['avTolls', 'tolls'], ['avFerries', 'ferries'], ['avUnp
   $(id).addEventListener('change', () => { S.avoid[key] = $(id).checked; store.set('avoid', S.avoid); });
 }
 $('go').addEventListener('click', () => {
-  if (S.tab === 'loop' && S.cands.length && S.cands[0].kind === 'loop') planLoop(3, true); else plan();
+  if (S.tab === 'loop' && S.loopMode === 'coffee') planCoffee();
+  else if (S.tab === 'loop' && S.cands.length && S.cands[0].kind === 'loop') planLoop(3, true); else plan();
 });
 $('loopUseMe').addEventListener('click', async () => { const p = S.me || await locate(); if (p) setLoopStart(p, 'My location'); });
 $('btnLocate').addEventListener('click', async () => {
@@ -955,6 +1071,7 @@ L.DomEvent.disableScrollPropagation($('panel'));
 
 /* ---------- boot ---------- */
 syncControls();
+syncLoopMode();
 renderStops();
 renderSaved();
 updateGo();
