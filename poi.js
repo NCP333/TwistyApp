@@ -2,25 +2,28 @@
    Loaded after app.js and uses its globals (S, map, $, el, store, …). */
 'use strict';
 
-const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 const GM_MAX_WAYPOINTS = 9;
 // Twisty price helper (Cloudflare Worker holding the Fuel Finder keys). Empty = live prices off.
 const PRICE_HELPER_URL = 'https://twisty-prices.nandesh94.workers.dev';
 const FUELS = { E10: 'Unleaded (E10)', E5: 'Super unleaded (E5)', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Premium diesel' };
-const FUEL_SHORT = { E10: 'E10', E5: 'E5', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Prem. diesel', B10: 'B10', HVO: 'HVO' };   // Google Maps directions links accept up to 9 waypoints between origin and destination
+const FUEL_SHORT = { E10: 'E10', E5: 'E5', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Prem. diesel', B10: 'B10', HVO: 'HVO' };
 
 const POI_KINDS = {
   biker:   { label: 'Biker café',   radius: 3000, color: '#df2459' },
   cycling: { label: 'Cycling café', radius: 3000, color: '#0a8a85' },
-  cafe:    { label: 'Café',         radius: 600,  color: '#8a5a2b' },
+  cafe:    { label: 'Café',         radius: 800,  color: '#8a5a2b' },
   fuel:    { label: 'Fuel',         radius: 500,  color: '#475569' },
   list:    { label: 'From my list', radius: 5000, color: '#7c3aed' },
 };
-const RX_BIKER = /biker|\bmoto|motorrad|motard|motorcycl|rider|harley|ducati|triumph|ace caf|petrolhead|bike ?(&|and|n'?) ?brew|bikes? ?(&|and|n'?) ?(coffee|breakfast)/i;
-const RX_CYCLE = /bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|chain ?ring|cadence|domestique|radl/i;
+// "Biker & cycle cafés": places whose name or tags say they're for riders
+const BIKER_WORDS = 'biker|bikers|moto|motorrad|motorcycl|motorbike|rider|harley|ducati|triumph|ace caf|petrolhead|pit ?stop|bike ?(&|and|n) ?brew|bikes? ?(&|and|n) ?(coffee|breakfast)|trucker|transport caf';
+const CYCLE_WORDS = 'bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|cadence|domestique|saddle|chainring';
+const RX_BIKER = new RegExp(BIKER_WORDS, 'i');
+const RX_CYCLE = new RegExp(CYCLE_WORDS, 'i');
 
 const P = {
-  kinds: new Set(store.get('poiKinds', ['biker', 'cycling', 'lists'])),
+  kinds: new Set(store.get('poiKinds2', ['biker', 'lists'])),
   fuel: store.get('fuelType', 'E10'),
   pricesNote: '',
   results: [],
@@ -67,36 +70,57 @@ function classify(tags) {
   const name = (tags.name || '') + ' ' + (tags['name:en'] || '') + ' ' + (tags.description || '');
   if (tags.motorcycle_friendly && tags.motorcycle_friendly !== 'no') return 'biker';
   if (RX_BIKER.test(name)) return 'biker';
-  if (tags.amenity === 'cafe' && RX_CYCLE.test(name)) return 'cycling';
-  if (tags.amenity === 'cafe' && /bicycle|cycling/.test(Object.keys(tags).join(' ')) && tags.bicycle !== 'no') return 'cycling';
+  if (RX_CYCLE.test(name)) return 'cycling';
+  if (/^service:bicycle|^cycling|^cyclist/.test(Object.keys(tags).join(' '))) return 'cycling';
   return tags.amenity === 'cafe' ? 'cafe' : null;
 }
 
+// Boxes that cover the route in ~12 km pieces, padded by the search distance (much faster than "around" a long line)
+function routeBoxes(samples, padM) {
+  const per = Math.max(50, Math.round(12000 / STEP)), boxes = [];
+  for (let i = 0; i < samples.length; i += per) {
+    let s = 90, w = 180, n = -90, e = -180;
+    for (let j = i; j < Math.min(samples.length, i + per + 1); j++) { const [la, lo] = samples[j]; s = Math.min(s, la); n = Math.max(n, la); w = Math.min(w, lo); e = Math.max(e, lo); }
+    const dLat = padM / 111000, dLng = padM / (111000 * Math.cos(rad((s + n) / 2)));
+    boxes.push([s - dLat, w - dLng, n + dLat, e + dLng]);
+  }
+  return boxes;
+}
+
 function overpassQuery(area, kinds) {
-  const ll = (p) => `${p[0].toFixed(5)},${p[1].toFixed(5)}`;
-  const A = (r) => area.line ? `(around:${r},${area.line.map(ll).join(',')})` : `(${area.bbox.map((v) => v.toFixed(4)).join(',')})`;
+  const bb = (b) => `(${b.map((v) => v.toFixed(4)).join(',')})`;
+  const boxes = (pad) => area.route ? routeBoxes(area.route.samples, pad) : [area.bbox];
   const eat = '["amenity"~"^(cafe|restaurant|biergarten|pub|fast_food)$"]';
   const q = [];
   if (kinds.has('biker')) {
-    q.push(`nwr${eat}["motorcycle_friendly"]${A(3000)};`);
-    q.push(`nwr${eat}["name"~"biker|moto|motorrad|motard|motorcycl|rider|harley|ducati|triumph|ace caf|petrolhead|brew",i]${A(3000)};`);
+    for (const b of boxes(POI_KINDS.biker.radius)) {
+      q.push(`nwr${eat}["motorcycle_friendly"]${bb(b)};`);
+      q.push(`nwr${eat}["name"~"${BIKER_WORDS}|${CYCLE_WORDS}",i]${bb(b)};`);
+    }
   }
-  if (kinds.has('cycling')) q.push(`nwr["amenity"="cafe"]["name"~"bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|cadence|domestique|radl",i]${A(3000)};`);
-  if (kinds.has('cafe')) q.push(`nwr["amenity"="cafe"]${A(600)};`);
-  if (kinds.has('fuel') && !PRICE_HELPER_URL) q.push(`nwr["amenity"="fuel"]${A(500)};`);
+  if (kinds.has('cafe')) for (const b of boxes(POI_KINDS.cafe.radius)) q.push(`nwr["amenity"="cafe"]${bb(b)};`);
+  if (kinds.has('fuel') && !PRICE_HELPER_URL) for (const b of boxes(POI_KINDS.fuel.radius)) q.push(`nwr["amenity"="fuel"]${bb(b)};`);
   if (!q.length) return null;
-  return `[out:json][timeout:45];(${q.join('')});out center tags 400;`;
+  return `[out:json][timeout:30];(${q.join('')});out center tags 1500;`;
 }
 
 async function overpass(query, signal) {
   let lastErr;
   for (const url of OVERPASS) {
+    // give each server 25 s, then try the next one
+    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 25000);
+    const onAbort = () => ctl.abort(); signal?.addEventListener('abort', onAbort);
     try {
-      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal });
-      if (r.status === 429 || r.status === 504) { lastErr = new Error('The café search server is busy. Try again in a minute.'); continue; }
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: ctl.signal });
+      if (r.status === 429 || r.status === 504) { lastErr = new Error('The café search servers are busy. Try again in a minute.'); continue; }
       if (!r.ok) { lastErr = new Error(`Café search failed (${r.status}).`); continue; }
-      return await r.json();
-    } catch (e) { if (e.name === 'AbortError') throw e; lastErr = new Error('Could not reach the café search server.'); }
+      const j = await r.json();
+      if (j.remark && /runtime error|timed out|out of memory/i.test(j.remark) && !(j.elements || []).length) { lastErr = new Error('The café search took too long. Try a shorter route or a smaller area.'); continue; }
+      return j;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      lastErr = new Error(e.name === 'AbortError' ? 'The café search took too long. Try again, or try a smaller area.' : 'Could not reach the café search servers.');
+    } finally { clearTimeout(t); signal?.removeEventListener('abort', onAbort); }
   }
   throw lastErr;
 }
@@ -133,7 +157,8 @@ async function findPois() {
         const nm = t.name || (t.amenity === 'fuel' ? (t.brand || t.operator) : null);
         if (lat == null || !nm) continue;
         const kind = classify(t);
-        if (!kind || (!kinds.has(kind) && !(kind === 'biker' && kinds.has('cafe')) && !(kind === 'cycling' && kinds.has('cafe')))) continue;
+        const chip = kind === 'cycling' ? 'biker' : kind;
+        if (!kind || (!kinds.has(chip) && !((kind === 'biker' || kind === 'cycling') && kinds.has('cafe')))) continue;
         const key = nm.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
         if (seen.has(key)) continue; seen.add(key);
         out.push({ id: e.type + e.id, name: t.amenity === 'fuel' && t.brand && !nm.toLowerCase().includes(t.brand.toLowerCase()) ? `${t.brand} · ${nm}` : nm, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
@@ -441,7 +466,7 @@ $('listFile').addEventListener('change', async (e) => {
     const lists = store.get('lists', []);
     lists.push({ id: Date.now().toString(36), name: file.name.replace(/\.(kml|kmz|gpx|geojson|json|csv)$/i, ''), places });
     if (!store.set('lists', lists)) throw new Error('This list is too large to store on this device.');
-    P.kinds.add('lists'); store.set('poiKinds', [...P.kinds]); syncPoiChips();
+    P.kinds.add('lists'); store.set('poiKinds2', [...P.kinds]); syncPoiChips();
     renderLists();
     toast(`Imported ${places.length} places. They now show up when you search for stops.`);
     findPois();
@@ -477,7 +502,7 @@ $('poiChips').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const k = b.dataset.k;
   if (P.kinds.has(k)) P.kinds.delete(k); else P.kinds.add(k);
-  store.set('poiKinds', [...P.kinds]); syncPoiChips();
+  store.set('poiKinds2', [...P.kinds]); syncPoiChips();
 });
 $('poiFind').addEventListener('click', findPois);
 $('btnCoffee').addEventListener('click', () => {
@@ -489,7 +514,7 @@ function updateGoogleSearch() {
   const c = S.cands[S.sel];
   const ctr = c ? L.latLngBounds(c.coords).getCenter() : map.getCenter();
   const z = c ? 10 : Math.max(9, Math.min(14, map.getZoom()));
-  const term = P.kinds.has('cycling') && !P.kinds.has('biker') ? 'cycling cafe' : 'motorcycle cafe';
+  const term = P.kinds.has('biker') ? 'biker cafe' : 'cafe';
   $('poiGoogle').href = `https://www.google.com/maps/search/${encodeURIComponent(term)}/@${ctr.lat.toFixed(5)},${ctr.lng.toFixed(5)},${z}z`;
 }
 map.on('moveend', updateGoogleSearch);

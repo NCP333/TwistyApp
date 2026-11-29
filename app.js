@@ -279,7 +279,8 @@ function buildReq(locs, extra = {}) {
   return {
     locations: locs.map((l) => {
       const o = { lat: +l.lat.toFixed(6), lon: +l.lng.toFixed(6), type: l.type || 'break' };
-      if (l.type === 'through') o.search_filter = { min_road_class: 'tertiary' };
+      if (l.heading != null) { o.heading = Math.round(l.heading); o.heading_tolerance = 50; }       // ride through in this direction
+      else if (l.type === 'through') o.search_filter = { min_road_class: l.minClass || 'tertiary' }; // keep loop stops off dead ends
       return o;
     }),
     costing: 'motorcycle',
@@ -519,6 +520,54 @@ function loopWaypoints(start, targetM, dirDeg, nPts, k) {
   return pts;
 }
 
+/* Out-and-back spurs: stretches where the route rides out and comes back the same way.
+   Returns merged [from, to] sample-index ranges. The ride out from, and back to, the start is allowed. */
+function findSpurs(samples, total) {
+  const m = samples.length, cell = 0.00035, cosl = Math.cos(rad(samples[0][0])) || 1;
+  const grid = new Map(), raw = [];
+  const key = (p) => [Math.floor(p[1] * cosl / cell), Math.floor(p[0] / cell)];
+  for (let i = 0; i < m; i++) {
+    const [cx, cy] = key(samples[i]);
+    let k = -1;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      for (const j of grid.get((cx + dx) + ':' + (cy + dy)) || []) {
+        if (j < i - 12 && (k < 0 || j < k) && hav(samples[i], samples[j]) < 35) k = j;
+      }
+    }
+    if (k >= 0) {
+      const len = (i - k) * STEP, q = (i - k) >> 2;
+      // out-and-back means the quarter points mirror each other; a genuine small loop doesn't
+      if (len > 150 && len < 0.4 * total && hav(samples[k + q], samples[i - q]) < 60) raw.push([k, i]);
+    }
+    const kk = cx + ':' + cy; if (!grid.has(kk)) grid.set(kk, []); grid.get(kk).push(i);
+  }
+  raw.sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const r of raw) { const last = out[out.length - 1]; if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else out.push([...r]); }
+  return out;
+}
+function spurLength(c) { return (c.spurs || []).reduce((s, [a, b]) => s + (b - a) * STEP, 0); }
+
+// Re-plan a loop through points on its own path, minus the spurs, each with a direction of travel.
+async function cleanLoop(c, start, signal) {
+  const keep = new Uint8Array(c.samples.length).fill(1);
+  for (const [a, b] of c.spurs) for (let i = a + 1; i < b; i++) keep[i] = 0;
+  const idx = []; for (let i = 0; i < keep.length; i++) if (keep[i]) idx.push(i);
+  const n = Math.max(4, Math.min(10, Math.round(c.total / 9000)));
+  const near = (i) => c.spurs.some(([a, b]) => Math.abs(i - a) < 10 || Math.abs(i - b) < 10);
+  const pts = [];
+  for (let k = 1; k <= n; k++) {
+    let t = Math.round((k / (n + 1)) * (idx.length - 1));
+    while (t < idx.length - 4 && near(idx[t])) t++;
+    const i = idx[t], i2 = idx[Math.min(idx.length - 1, t + 3)];
+    if (i2 === i) continue;
+    pts.push({ lat: c.samples[i][0], lng: c.samples[i][1], type: 'through', heading: bearing(c.samples[i], c.samples[i2]) });
+  }
+  const locs = [{ ...start, type: 'break' }, ...pts, { ...start, type: 'break' }];
+  const j = await valhalla(buildReq(locs), signal);
+  return makeCand(j.trip, locs, 'loop');
+}
+
 async function planLoop(count = 4, append = false) {
   const start = S.loopStart;
   if (!start) { toast('Choose a start first: use your location or tap the map.'); return; }
@@ -533,18 +582,28 @@ async function planLoop(count = 4, append = false) {
       status(`Scouting loop ${n + 1} of ${count}…`);
       const wps = loopWaypoints(start, target, S.dir, lvl.loopPts, k);
       const mk = (type) => [{ ...start, type: 'break' }, ...wps.map((p) => ({ ...p, type })), { ...start, type: 'break' }];
-      let j, locs = mk(target < 25000 ? 'break' : 'through');   // short loops: let waypoints snap to any road
+      // stops are "through" points: the route may not turn round at them
+      const minClass = target < 25000 ? 'unclassified' : 'tertiary';
+      let j, locs = mk('through').map((l) => (l.type === 'through' ? { ...l, minClass } : l));
       try { j = await valhalla(buildReq(locs), ctl.signal); }
       catch (e) {
         if (e.name === 'AbortError') throw e;
-        locs = mk('break');
+        locs = locs.map((l) => (l.type === 'through' ? { ...l, minClass: 'residential' } : l));
         try { j = await valhalla(buildReq(locs), ctl.signal); } catch (e2) { if (e2.name === 'AbortError') throw e2; fail++; status(e2.message); continue; }
       }
-      const c = makeCand(j.trip, locs, 'loop');
+      let c = makeCand(j.trip, locs, 'loop');
       if (!c) { fail++; continue; }
+      c.spurs = findSpurs(c.samples, c.total);
+      if (c.spurs.length) {
+        status(`Smoothing loop ${n + 1}…`);
+        try {
+          const c2 = await cleanLoop(c, start, ctl.signal);
+          if (c2) { c2.spurs = findSpurs(c2.samples, c2.total); if (spurLength(c2) < spurLength(c)) c = c2; }
+        } catch (e) { if (e.name === 'AbortError') throw e; }
+      }
       const ratio = c.total / target;
       k = Math.min(1.2, Math.max(0.35, k / Math.sqrt(ratio)));   // nudge toward the right size
-      c.rank = c.score * (1 - 0.9 * c.overlap) - 70 * Math.abs(ratio - 1);
+      c.rank = c.score * (1 - 0.9 * c.overlap) - 70 * Math.abs(ratio - 1) - 300 * (spurLength(c) / c.total);
       S.cands.push(c); ok++;
       rankAndShow(ok === 1 && !append);
       if (ok === 1) fitRoute();
@@ -622,7 +681,7 @@ function plan() { return S.tab === 'ab' ? planAB() : planLoop(); }
 /* ---------- share / gpx / save ---------- */
 function setHash() {
   const c = S.cands[S.sel]; if (!c) return;
-  const locs = c.locs.map((l) => `${l.lat.toFixed(5)},${l.lng.toFixed(5)}${l.type === 'through' ? 't' : ''}`).join(';');
+  const locs = c.locs.map((l) => `${l.lat.toFixed(5)},${l.lng.toFixed(5)}${l.type === 'through' ? 't' + (l.heading != null ? Math.round(l.heading) : '') : ''}`).join(';');
   history.replaceState(null, '', `#${c.kind}=${locs}&c=${S.curvy}`);
 }
 function readHash() {
@@ -630,7 +689,12 @@ function readHash() {
   const kind = h.has('loop') ? 'loop' : h.has('ab') ? 'ab' : null;
   if (!kind) return false;
   if (CURVY[h.get('c')]) S.curvy = h.get('c');
-  const locs = h.get(kind).split(';').map((s) => { const t = s.endsWith('t'); const [la, lo] = s.replace(/t$/, '').split(',').map(Number); return { lat: la, lng: lo, type: t ? 'through' : 'break' }; }).filter((l) => isFinite(l.lat) && isFinite(l.lng));
+  const locs = h.get(kind).split(';').map((s) => {
+    const m = s.match(/^(-?[\d.]+),(-?[\d.]+)(t(\d+)?)?$/); if (!m) return null;
+    const l = { lat: +m[1], lng: +m[2], type: m[3] ? 'through' : 'break' };
+    if (m[4]) l.heading = +m[4];
+    return l;
+  }).filter((l) => l && isFinite(l.lat) && isFinite(l.lng));
   if (locs.length < 2) return false;
   if (kind === 'loop') { switchTab('loop'); setLoopStart(locs[0]); }
   else { switchTab('ab'); S.stops = locs.map((l) => ({ lat: l.lat, lng: l.lng, label: fmtLatLng(l) })); S.stops.forEach((s) => reverse(s).then(renderStops)); renderStops(); drawMarkers(); }
