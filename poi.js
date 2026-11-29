@@ -5,7 +5,7 @@
 const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 const GM_MAX_WAYPOINTS = 9;
 // Twisty price helper (Cloudflare Worker holding the Fuel Finder keys). Empty = live prices off.
-const PRICE_HELPER_URL = '';
+const PRICE_HELPER_URL = 'https://twisty-prices.nandesh94.workers.dev';
 const FUELS = { E10: 'Unleaded (E10)', E5: 'Super unleaded (E5)', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Premium diesel' };
 const FUEL_SHORT = { E10: 'E10', E5: 'E5', B7_STANDARD: 'Diesel', B7_PREMIUM: 'Prem. diesel', B10: 'B10', HVO: 'HVO' };   // Google Maps directions links accept up to 9 waypoints between origin and destination
 
