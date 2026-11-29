@@ -297,10 +297,16 @@ async function valhalla(body, signal) {
   lastReq = Date.now();
   let res, j;
   try {
-    res = await fetch(VALHALLA + '?json=' + encodeURIComponent(JSON.stringify(body)), { signal });
-    j = await res.json().catch(() => null);
+    // give up on a request after 30 s so a stalled server can't freeze the planner
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+    const onAbort = () => ctl.abort(); signal?.addEventListener('abort', onAbort);
+    try {
+      res = await fetch(VALHALLA + '?json=' + encodeURIComponent(JSON.stringify(body)), { signal: ctl.signal });
+      j = await res.json().catch(() => null);
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
   } catch (e) {
-    if (e.name === 'AbortError') throw e;
+    if (signal?.aborted) throw e;
+    if (e.name === 'AbortError') throw new Error('The routing server took too long to answer. Try again.');
     throw new Error('Could not reach the routing server. Check your connection and try again.');
   }
   if (res.status === 429) throw new Error('The routing server is busy. Wait a few seconds and try again.');
@@ -426,7 +432,7 @@ function drawRoute() {
     }
   }
   c.locs.filter((p) => p.poi).forEach((p) => L.marker([p.lat, p.lng], { icon: poiIcon('biker', true), interactive: false, zIndexOffset: 600 }).addTo(routeLayer));
-  if (c.kind === 'loop') c.locs.slice(1, -1).filter((p) => !p.poi).forEach((p) => L.marker([p.lat, p.lng], { icon: L.divIcon({ className: '', html: '<div class="mk w"></div>', iconSize: [14, 14], iconAnchor: [7, 7] }), interactive: false }).addTo(routeLayer));
+  // the loop's own planning points aren't stops, so they aren't drawn
 }
 
 function fitRoute() {
@@ -577,8 +583,11 @@ async function planLoop(count = 4, append = false) {
   let k = store.get('loopK', 0.72);           // straight-line loop length ÷ road length, learned as you go
   if (!append) clearRoute();
   let ok = 0, fail = 0;
+  const spurry = [];                       // loops that still ride out and back; shown only if nothing better turns up
+  const clean = (c) => spurLength(c) / c.total < 0.04;
   try {
-    for (let n = 0; n < count && !ctl.signal.aborted; n++) {
+    for (let n = 0, tries = 0; ok < count && tries < count * 2 + 1 && !ctl.signal.aborted; tries++) {
+      n = ok;
       status(`Scouting loop ${n + 1} of ${count}…`);
       const wps = loopWaypoints(start, target, S.dir, lvl.loopPts, k);
       const mk = (type) => [{ ...start, type: 'break' }, ...wps.map((p) => ({ ...p, type })), { ...start, type: 'break' }];
@@ -598,17 +607,23 @@ async function planLoop(count = 4, append = false) {
         status(`Smoothing loop ${n + 1}…`);
         try {
           const c2 = await cleanLoop(c, start, ctl.signal);
-          if (c2) { c2.spurs = findSpurs(c2.samples, c2.total); if (spurLength(c2) < spurLength(c)) c = c2; }
+          if (c2) { c2.spurs = findSpurs(c2.samples, c2.total); if (spurLength(c2) < spurLength(c) && c2.total > 0.6 * target) c = c2; }
         } catch (e) { if (e.name === 'AbortError') throw e; }
       }
       const ratio = c.total / target;
       k = Math.min(1.2, Math.max(0.35, k / Math.sqrt(ratio)));   // nudge toward the right size
       c.rank = c.score * (1 - 0.9 * c.overlap) - 70 * Math.abs(ratio - 1) - 300 * (spurLength(c) / c.total);
+      if (!clean(c)) { spurry.push(c); continue; }
       S.cands.push(c); ok++;
       rankAndShow(ok === 1 && !append);
       if (ok === 1) fitRoute();
     }
     store.set('loopK', k);
+    if (ok < 2 && spurry.length) {
+      spurry.sort((x, y) => y.rank - x.rank);
+      for (const c of spurry.slice(0, 2 - ok)) { S.cands.push(c); ok++; }
+      rankAndShow(!append);
+    }
     if (!ok) status(fail ? 'No loop found here. Try a different length, direction, or start point.' : '');
     else { status(''); fitRoute(); }
     if (ok) setHash();
