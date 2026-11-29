@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Twisty</title>
+<meta name="description" content="Plan curvy motorcycle routes and round trips from wherever you are.">
+<meta name="theme-color" content="#0e1314">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Saira+Condensed:wght@600;700&display=swap">
+<link rel="stylesheet" href="lib/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map" aria-label="Map"></div>
+
+<header class="topbar">
+  <div class="brand" aria-label="Twisty">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><path d="M5 26c6 0 4-8 11-8s5-12 11-12" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>
+    <span>TWISTY</span>
+  </div>
+  <div class="search">
+    <input id="q" type="search" placeholder="Search a town, pass or address" autocomplete="off" aria-label="Search places">
+    <ul id="results" class="results" hidden></ul>
+  </div>
+</header>
+
+<div class="fabs">
+  <button id="btnLocate" class="fab" title="Show my location" aria-label="Show my location">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+  </button>
+  <button id="btnCoffee" class="fab" title="Find coffee stops" aria-label="Find coffee stops">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9Zm12 1h1.5a2.5 2.5 0 0 1 0 5H16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M8 3c-1 1.5 1 2 0 4M12 3c-1 1.5 1 2 0 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+  </button>
+  <button id="btnLayers" class="fab" title="Change map style" aria-label="Change map style">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 3 2 8l10 5 10-5-10-5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m2 13 10 5 10-5M2 17.5l10 5 10-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" opacity=".6"/></svg>
+  </button>
+</div>
+
+<section id="panel" class="panel" aria-label="Route planner">
+  <button class="handle" id="handle" aria-label="Collapse or expand the planner"><span></span></button>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="loop" aria-selected="true">Round trip</button>
+    <button role="tab" data-tab="ab" aria-selected="false">A → B</button>
+    <button role="tab" data-tab="saved" aria-selected="false">Saved <span id="savedCount" class="count"></span></button>
+  </nav>
+
+  <div class="scroll">
+    <div class="pane" id="pane-loop">
+      <div class="field">
+        <div class="label">Start</div>
+        <div class="startrow">
+          <span class="pin s">S</span>
+          <span id="loopStart" class="startname">Finding your location…</span>
+          <button id="loopUseMe" class="link" type="button">Use my location</button>
+        </div>
+        <p class="hint">Or tap anywhere on the map, or search above.</p>
+      </div>
+      <div class="field">
+        <label class="label" for="dist">Ride length <output id="distOut" class="num">120 km</output></label>
+        <input type="range" id="dist" min="30" max="400" step="10" value="120">
+        <div class="ticks num"><span>30</span><span>150</span><span>275</span><span>400</span></div>
+      </div>
+      <div class="field">
+        <div class="label">Head towards</div>
+        <div class="chips" id="dirChips" role="radiogroup" aria-label="Direction">
+          <button data-dir="" aria-pressed="true">Any</button>
+          <button data-dir="0">N</button><button data-dir="45">NE</button>
+          <button data-dir="90">E</button><button data-dir="135">SE</button>
+          <button data-dir="180">S</button><button data-dir="225">SW</button>
+          <button data-dir="270">W</button><button data-dir="315">NW</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-ab" hidden>
+      <ol id="stops" class="stops"></ol>
+      <p class="hint">Tap the map to set your start, stops and destination. Drag pins to move them.</p>
+    </div>
+
+    <div class="pane" id="pane-saved" hidden>
+      <ul id="savedList" class="saved"></ul>
+    </div>
+
+    <div id="options">
+      <div class="field">
+        <div class="label">Curviness</div>
+        <div class="seg" id="curvySeg" role="radiogroup" aria-label="Curviness">
+          <button data-c="fast"><b>Quick</b><small>main roads ok</small></button>
+          <button data-c="curvy" aria-pressed="true"><b>Curvy</b><small>no motorways</small></button>
+          <button data-c="twisty"><b>Extra twisty</b><small>back roads</small></button>
+        </div>
+      </div>
+      <div class="field toggles">
+        <label><input type="checkbox" id="avTolls"> Avoid tolls</label>
+        <label><input type="checkbox" id="avFerries"> Avoid ferries</label>
+        <label><input type="checkbox" id="avUnpaved" checked> Avoid unpaved</label>
+      </div>
+      <button id="go" class="go" type="button">Find twisty loops</button>
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+    </div>
+
+    <div id="resultBlock" hidden>
+      <div class="label">Options <span class="muted">· tap to compare</span></div>
+      <div id="cands" class="cands"></div>
+
+      <div class="stats">
+        <div class="gauge">
+          <svg viewBox="0 0 120 70" aria-hidden="true">
+            <path d="M12 62a48 48 0 0 1 96 0" class="g-track"/>
+            <path id="gArc" d="M12 62a48 48 0 0 1 96 0" class="g-arc" pathLength="100" stroke-dasharray="0 100"/>
+            <g id="gNeedle" transform="rotate(-90 60 62)"><path d="M60 62 60 20" class="g-needle"/></g>
+            <circle cx="60" cy="62" r="4.5" class="g-hub"/>
+          </svg>
+          <div class="g-val num" id="gVal">0</div>
+          <div class="g-cap">Curvy score</div>
+        </div>
+        <dl class="nums">
+          <div><dt>Distance</dt><dd class="num" id="stDist">–</dd></div>
+          <div><dt>Ride time</dt><dd class="num" id="stTime">–</dd></div>
+          <div><dt>Twisty sections</dt><dd class="num" id="stTwisty">–</dd></div>
+          <div><dt>Turns per km</dt><dd class="num" id="stDeg">–</dd></div>
+        </dl>
+      </div>
+      <div class="mix" id="mix" aria-label="Road character breakdown"></div>
+      <ul class="legend">
+        <li><i class="c0"></i>Straight</li><li><i class="c1"></i>Flowing</li><li><i class="c2"></i>Curvy</li><li><i class="c3"></i>Twisty</li>
+      </ul>
+
+      <ul id="routeStops" class="stops" hidden></ul>
+
+      <div class="actions">
+        <button id="btnRide" class="go">Ride</button>
+        <a id="btnGmaps" class="go gm" href="#" target="_blank" rel="noopener">Google Maps</a>
+        <button id="btnSave" class="ghost">Save</button>
+        <button id="btnGpx" class="ghost">GPX</button>
+        <button id="btnShare" class="ghost">Share</button>
+        <button id="btnClear" class="ghost">Clear</button>
+      </div>
+
+      <div id="gmParts" class="gm-parts" hidden></div>
+
+      <details class="turns">
+        <summary>Turn-by-turn <span id="turnCount" class="muted"></span></summary>
+        <ol id="turns"></ol>
+      </details>
+    </div>
+
+    <section class="poi" id="poiBlock">
+      <div class="label">Coffee &amp; fuel stops</div>
+      <div class="chips" id="poiChips" aria-label="What to look for">
+        <button data-k="biker">Biker cafés</button>
+        <button data-k="cycling">Cycling cafés</button>
+        <button data-k="cafe">Any café</button>
+        <button data-k="fuel">Fuel</button>
+        <button data-k="lists">My lists</button>
+      </div>
+      <div class="poi-go">
+        <button id="poiFind" class="ghost strong" type="button">Find in this area</button>
+        <a id="poiGoogle" class="ghost" href="https://www.google.com/maps/search/motorcycle+cafe" target="_blank" rel="noopener">Search Google Maps</a>
+      </div>
+      <div id="poiStatus" class="status" role="status" aria-live="polite"></div>
+      <ul id="poiList" class="poilist"></ul>
+      <details class="lists">
+        <summary>My café lists <span id="listCount" class="muted"></span></summary>
+        <p class="hint">Import places from the Bike &amp; Brew map, MCN Pit Stop, any Google My Maps map, or your Google saved places (Google Takeout). Accepts KML, KMZ, GPX, GeoJSON or CSV with name, lat and lng columns.</p>
+        <label class="ghost file" for="listFile">Import a file<input type="file" id="listFile" accept=".kml,.kmz,.gpx,.geojson,.json,.csv,application/vnd.google-earth.kml+xml,application/gpx+xml" hidden></label>
+        <ul id="listList" class="saved"></ul>
+      </details>
+    </section>
+
+    <div class="foot">
+      <button id="unitBtn" class="link" type="button">Units: km</button>
+      <span class="muted">Routing by Valhalla on FOSSGIS servers · Cafés from OpenStreetMap via Overpass · Map data © OpenStreetMap contributors</span>
+    </div>
+  </div>
+</section>
+
+<div id="ride" class="ride" hidden>
+  <div class="ride-top">
+    <div class="ride-arrow" id="rideArrow"></div>
+    <div class="ride-text">
+      <div class="ride-dist num" id="rideDist">–</div>
+      <div class="ride-instr" id="rideInstr">Waiting for GPS…</div>
+    </div>
+  </div>
+  <div class="ride-bottom">
+    <div><span class="num" id="rideLeft">–</span><small>to go</small></div>
+    <div><span class="num" id="rideEta">–</span><small>arrive</small></div>
+    <button id="rideCenter" class="ghost" hidden>Recenter</button>
+    <button id="rideExit" class="ghost">End ride</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="alert" hidden></div>
+
+<script src="lib/leaflet.js"></script>
+<script src="app.js"></script>
+<script src="poi.js"></script>
+</body>
+</html>

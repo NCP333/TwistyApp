@@ -1,0 +1,446 @@
+/* Twisty — coffee & fuel stops, imported café lists, and Google Maps export.
+   Loaded after app.js and uses its globals (S, map, $, el, store, …). */
+'use strict';
+
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const GM_MAX_WAYPOINTS = 9;   // Google Maps directions links accept up to 9 waypoints between origin and destination
+
+const POI_KINDS = {
+  biker:   { label: 'Biker café',   radius: 3000, color: '#df2459' },
+  cycling: { label: 'Cycling café', radius: 3000, color: '#0a8a85' },
+  cafe:    { label: 'Café',         radius: 600,  color: '#8a5a2b' },
+  fuel:    { label: 'Fuel',         radius: 500,  color: '#475569' },
+  list:    { label: 'From my list', radius: 5000, color: '#7c3aed' },
+};
+const RX_BIKER = /biker|\bmoto|motorrad|motard|motorcycl|rider|harley|ducati|triumph|ace caf|petrolhead|bike ?(&|and|n'?) ?brew|bikes? ?(&|and|n'?) ?(coffee|breakfast)/i;
+const RX_CYCLE = /bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|chain ?ring|cadence|domestique|radl/i;
+
+const P = {
+  kinds: new Set(store.get('poiKinds', ['biker', 'cycling', 'lists'])),
+  results: [],
+  layer: L.layerGroup().addTo(map),
+  ctl: null,
+};
+
+/* ---------- small geo helpers ---------- */
+function nearestSample(samples, lat, lng, from = 0, to = samples.length, stride = 1) {
+  let bi = -1, bd = Infinity;
+  for (let i = Math.max(0, from); i < Math.min(samples.length, to); i += stride) {
+    const d = hav([lat, lng], samples[i]); if (d < bd) { bd = d; bi = i; }
+  }
+  return { i: bi, d: bd };
+}
+function nearestFine(samples, lat, lng) {
+  const c = nearestSample(samples, lat, lng, 0, samples.length, 4);
+  return nearestSample(samples, lat, lng, c.i - 6, c.i + 7, 1);
+}
+// Douglas–Peucker on lat/lng using a local metric projection
+function simplify(pts, tolM) {
+  if (pts.length < 3) return pts.slice();
+  const k = Math.cos(rad(pts[0][0])) * 111320, kl = 110540;
+  const xy = pts.map(([la, lo]) => [lo * k, la * kl]);
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const [ax, ay] = xy[a], [bx, by] = xy[b], dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
+    let mi = -1, md = 0;
+    for (let i = a + 1; i < b; i++) {
+      const t = Math.max(0, Math.min(1, ((xy[i][0] - ax) * dx + (xy[i][1] - ay) * dy) / L2));
+      const d = Math.hypot(xy[i][0] - ax - t * dx, xy[i][1] - ay - t * dy);
+      if (d > md) { md = d; mi = i; }
+    }
+    if (md > tolM) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+/* ---------- searching ---------- */
+function classify(tags) {
+  if (tags.amenity === 'fuel') return 'fuel';
+  const name = (tags.name || '') + ' ' + (tags['name:en'] || '') + ' ' + (tags.description || '');
+  if (tags.motorcycle_friendly && tags.motorcycle_friendly !== 'no') return 'biker';
+  if (RX_BIKER.test(name)) return 'biker';
+  if (tags.amenity === 'cafe' && RX_CYCLE.test(name)) return 'cycling';
+  if (tags.amenity === 'cafe' && /bicycle|cycling/.test(Object.keys(tags).join(' ')) && tags.bicycle !== 'no') return 'cycling';
+  return tags.amenity === 'cafe' ? 'cafe' : null;
+}
+
+function overpassQuery(area, kinds) {
+  const ll = (p) => `${p[0].toFixed(5)},${p[1].toFixed(5)}`;
+  const A = (r) => area.line ? `(around:${r},${area.line.map(ll).join(',')})` : `(${area.bbox.map((v) => v.toFixed(4)).join(',')})`;
+  const eat = '["amenity"~"^(cafe|restaurant|biergarten|pub|fast_food)$"]';
+  const q = [];
+  if (kinds.has('biker')) {
+    q.push(`nwr${eat}["motorcycle_friendly"]${A(3000)};`);
+    q.push(`nwr${eat}["name"~"biker|moto|motorrad|motard|motorcycl|rider|harley|ducati|triumph|ace caf|petrolhead|brew",i]${A(3000)};`);
+  }
+  if (kinds.has('cycling')) q.push(`nwr["amenity"="cafe"]["name"~"bike|bicycle|cycl|velo|vélo|pedal|peloton|spoke|wheel|cadence|domestique|radl",i]${A(3000)};`);
+  if (kinds.has('cafe')) q.push(`nwr["amenity"="cafe"]${A(600)};`);
+  if (kinds.has('fuel')) q.push(`nwr["amenity"="fuel"]${A(500)};`);
+  if (!q.length) return null;
+  return `[out:json][timeout:45];(${q.join('')});out center tags 400;`;
+}
+
+async function overpass(query, signal) {
+  let lastErr;
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal });
+      if (r.status === 429 || r.status === 504) { lastErr = new Error('The café search server is busy. Try again in a minute.'); continue; }
+      if (!r.ok) { lastErr = new Error(`Café search failed (${r.status}).`); continue; }
+      return await r.json();
+    } catch (e) { if (e.name === 'AbortError') throw e; lastErr = new Error('Could not reach the café search server.'); }
+  }
+  throw lastErr;
+}
+
+function searchArea() {
+  const c = S.cands[S.sel];
+  if (c) {
+    let tol = 120, line = simplify(c.samples, tol);
+    while (line.length > 350) { tol *= 1.6; line = simplify(c.samples, tol); }
+    return { line, route: c };
+  }
+  const b = map.getBounds();
+  const diag = hav([b.getSouth(), b.getWest()], [b.getNorth(), b.getEast()]);
+  if (diag > 120000) return { tooBig: true };
+  return { bbox: [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()] };
+}
+
+async function findPois() {
+  const area = searchArea();
+  if (area.tooBig) { poiStatus('Zoom in to a smaller area, or plan a route, then search again.'); return; }
+  P.ctl?.abort(); P.ctl = new AbortController();
+  const kinds = P.kinds;
+  const out = [];
+  $('poiFind').disabled = true;
+  try {
+    const q = overpassQuery(area, kinds);
+    if (q) {
+      poiStatus(area.route ? 'Searching along your route…' : 'Searching this area…');
+      const j = await overpass(q, P.ctl.signal);
+      const seen = new Set();
+      for (const e of j.elements || []) {
+        const t = e.tags || {};
+        const lat = e.lat ?? e.center?.lat, lng = e.lon ?? e.center?.lon;
+        if (lat == null || !t.name) continue;
+        const kind = classify(t);
+        if (!kind || (!kinds.has(kind) && !(kind === 'biker' && kinds.has('cafe')) && !(kind === 'cycling' && kinds.has('cafe')))) continue;
+        const key = t.name.toLowerCase() + Math.round(lat * 1000) + Math.round(lng * 1000);
+        if (seen.has(key)) continue; seen.add(key);
+        out.push({ id: e.type + e.id, name: t.name, lat, lng, kind, hours: t.opening_hours, web: t.website || t['contact:website'], src: 'OpenStreetMap' });
+      }
+    }
+    if (kinds.has('lists')) {
+      for (const lst of store.get('lists', [])) for (const p of lst.places) out.push({ id: 'l' + lst.id + p.lat + p.lng, name: p.n, lat: p.lat, lng: p.lng, kind: 'list', note: p.d, src: lst.name });
+    }
+    // place each one relative to the route (or the map view)
+    const res = [];
+    for (const p of out) {
+      if (area.route) {
+        const n = nearestFine(area.route.samples, p.lat, p.lng);
+        if (n.d > POI_KINDS[p.kind].radius) continue;
+        p.idx = n.i; p.off = n.d; p.along = n.i * STEP;
+      } else if (area.bbox) {
+        const [s, w, nn, e] = area.bbox;
+        if (p.lat < s || p.lat > nn || p.lng < w || p.lng > e) continue;
+        p.off = hav([p.lat, p.lng], [map.getCenter().lat, map.getCenter().lng]);
+      }
+      res.push(p);
+    }
+    const rankKind = { biker: 0, list: 1, cycling: 2, cafe: 3, fuel: 4 };
+    res.sort(area.route ? (a, b) => a.along - b.along : (a, b) => rankKind[a.kind] - rankKind[b.kind] || a.off - b.off);
+    P.results = res.slice(0, 120);
+    renderPois();
+    poiStatus(P.results.length ? '' : (area.route ? 'Nothing found near this route. Try “Any café”, or search Google Maps.' : 'Nothing found here. Try “Any café”, zoom out a little, or search Google Maps.'));
+    if (P.results.length && !area.route) map.fitBounds(L.latLngBounds(P.results.map((p) => [p.lat, p.lng])).pad(0.2), { maxZoom: 13 });
+  } catch (e) { if (e.name !== 'AbortError') poiStatus(e.message); }
+  finally { $('poiFind').disabled = false; }
+}
+function poiStatus(m) { $('poiStatus').textContent = m || ''; }
+
+/* ---------- rendering ---------- */
+const CUP = '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9Zm12 1h1.5a2.5 2.5 0 0 1 0 5H16" fill="none" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/><path d="M8 3c-1 1.5 1 2 0 4M12 3c-1 1.5 1 2 0 4" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const PUMP = '<svg viewBox="0 0 24 24" width="15" height="15"><path d="M5 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16M4 21h12M7 8h6M15 10h2l2 2v6a1.5 1.5 0 0 0 3 0V9l-3-3" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+function poiIcon(kind, onRoute) {
+  const k = POI_KINDS[kind] || POI_KINDS.cafe;
+  return L.divIcon({ className: '', html: `<div class="poi-mk${onRoute ? ' on' : ''}" style="background:${k.color}">${kind === 'fuel' ? PUMP : CUP}</div>`, iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -14] });
+}
+function gmPlaceUrl(p) { return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name + ' ' + p.lat.toFixed(5) + ',' + p.lng.toFixed(5))}`; }
+function isOnRoute(p) { const c = S.cands[S.sel]; return !!c?.locs.some((l) => l.poi && Math.abs(l.lat - p.lat) < 1e-5 && Math.abs(l.lng - p.lng) < 1e-5); }
+
+function poiPopup(p) {
+  const box = el('div', { class: 'popup-actions' },
+    el('b', { text: p.name }),
+    el('small', { class: 'pp-sub', text: [POI_KINDS[p.kind].label, p.kind === 'list' ? p.src : null, p.off != null && p.along != null ? `km ${Math.round(p.along / 1000)} · ${fmtDist(p.off, true)} off route` : null].filter(Boolean).join(' · ') }));
+  if (p.hours) box.append(el('small', { class: 'pp-sub', text: 'Hours: ' + p.hours }));
+  if (p.note) box.append(el('small', { class: 'pp-sub', text: p.note.slice(0, 140) }));
+  box.append(isOnRoute(p)
+    ? el('button', { class: 'alt', text: 'Remove from route', onclick: () => { map.closePopup(); removePoiFromRoute(p); } })
+    : el('button', { text: S.cands[S.sel] ? 'Add to route' : 'Ride here', onclick: () => { map.closePopup(); addPoiToRoute(p); } }));
+  box.append(el('a', { class: 'pp-link', href: gmPlaceUrl(p), target: '_blank', rel: 'noopener', text: 'Open in Google Maps' }));
+  if (p.web && /^https?:\/\//.test(p.web)) box.append(el('a', { class: 'pp-link', href: p.web, target: '_blank', rel: 'noopener', text: 'Website' }));
+  return box;
+}
+
+function renderPois() {
+  P.layer.clearLayers();
+  const ul = $('poiList'); ul.replaceChildren();
+  for (const p of P.results) {
+    const on = isOnRoute(p);
+    const m = L.marker([p.lat, p.lng], { icon: poiIcon(p.kind, on), zIndexOffset: on ? 500 : 0 }).addTo(P.layer);
+    m.bindPopup(() => poiPopup(p), { closeButton: false });
+    const where = p.along != null ? `km ${Math.round((S.units === 'mi' ? p.along / 1609.344 : p.along / 1000))} · ${fmtDist(p.off, true)} off` : fmtDist(p.off, true) + ' away';
+    ul.append(el('li', {},
+      el('span', { class: 'poi-dot', style: `background:${POI_KINDS[p.kind].color}` }),
+      el('button', { class: 'poi-name', onclick: () => { map.flyTo([p.lat, p.lng], 15, { duration: 0.6 }); setTimeout(() => m.openPopup(), 650); } },
+        el('b', { text: p.name }), el('small', { text: `${POI_KINDS[p.kind].label}${p.kind === 'list' ? ' · ' + p.src : ''} · ${where}` })),
+      on ? el('button', { class: 'mini on', text: 'Added', onclick: () => removePoiFromRoute(p) })
+         : el('button', { class: 'mini', text: S.cands[S.sel] ? 'Add' : 'Go', onclick: () => addPoiToRoute(p) })));
+  }
+  $('poiFind').textContent = S.cands[S.sel] ? 'Find along route' : 'Find in this area';
+}
+
+/* ---------- route editing ---------- */
+function locIndices(c) {
+  const idx = []; let from = 0;
+  c.locs.forEach((l, i) => {
+    if (i === 0) { idx.push(0); return; }
+    if (i === c.locs.length - 1) { idx.push(c.samples.length - 1); return; }
+    const n = nearestSample(c.samples, l.lat, l.lng, from, c.samples.length, 2);
+    idx.push(n.i); from = n.i;
+  });
+  return idx;
+}
+
+async function addPoiToRoute(p) {
+  const c = S.cands[S.sel];
+  if (!c) {   // no route yet: plan A → B to it
+    if (S.tab !== 'ab') { S.stops = []; switchTab('ab'); }
+    if (!S.stops.length && S.me) addStop({ ...S.me }, 'My location');
+    addStop(p, p.name, S.stops.length >= 2 ? 'via' : 'end');
+    return;
+  }
+  const idx = locIndices(c);
+  const pi = p.idx ?? nearestFine(c.samples, p.lat, p.lng).i;
+  let at = idx.findIndex((v, i) => i > 0 && v > pi);
+  if (at < 1) at = c.locs.length - 1;
+  const locs = c.locs.map((l) => ({ ...l }));
+  locs.splice(at, 0, { lat: p.lat, lng: p.lng, type: 'break', name: p.name, poi: true });
+  await rerouteWith(locs, c.kind, `Added ${p.name}.`);
+}
+async function removePoiFromRoute(p) {
+  const c = S.cands[S.sel]; if (!c) return;
+  const locs = c.locs.filter((l) => !(l.poi && Math.abs(l.lat - p.lat) < 1e-5 && Math.abs(l.lng - p.lng) < 1e-5));
+  await rerouteWith(locs, c.kind, `Removed ${p.name}.`);
+}
+async function rerouteWith(locs, kind, msg) {
+  const ctl = begin();
+  try {
+    status('Updating route…');
+    const j = await valhalla(buildReq(locs), ctl.signal);
+    const c = makeCand(j.trip, locs, kind);
+    if (!c) throw new Error('No route found with that stop.');
+    c.rank = 0;
+    if (kind === 'ab') {
+      const old = S.stops;
+      S.stops = locs.filter((l) => l.type !== 'through').map((l) => ({ lat: l.lat, lng: l.lng, label: l.name || old.find((o) => Math.abs(o.lat - l.lat) < 1e-6 && Math.abs(o.lng - l.lng) < 1e-6)?.label || fmtLatLng(l) }));
+      renderStops(); drawMarkers();
+    }
+    S.cands = [c]; select(0); setHash();
+    // keep café positions in sync with the new geometry
+    for (const p of P.results) { const n = nearestFine(c.samples, p.lat, p.lng); p.idx = n.i; p.off = n.d; p.along = n.i * STEP; }
+    renderPois();
+    status(''); if (msg) toast(msg, 2000);
+  } catch (e) { if (e.name !== 'AbortError') status(e.message); }
+  finally { end(ctl); }
+}
+
+function renderRouteStops(c) {
+  const ul = $('routeStops'); ul.replaceChildren();
+  const ps = c ? c.locs.filter((l) => l.poi) : [];
+  ul.hidden = !ps.length;
+  for (const l of ps) {
+    ul.append(el('li', {}, el('span', { class: 'pin cup' }), el('span', { class: 'startname', text: l.name || fmtLatLng(l) }),
+      el('button', { 'aria-label': 'Remove this stop', text: '×', onclick: () => removePoiFromRoute({ ...l }) })));
+  }
+}
+
+/* ---------- Google Maps export ---------- */
+function gmapsLinks(c) {
+  const s = c.samples, m = s.length, D = c.total;
+  const idx = locIndices(c);
+  const pts = [];
+  c.locs.forEach((l, k) => { if (k > 0 && k < c.locs.length - 1 && l.type !== 'through') pts.push({ i: idx[k], p: [l.lat, l.lng], must: true }); });
+  // shaping points keep Google on our roads; nudge each onto the twistiest bit nearby
+  // ~one shaping point every 10–15 km: fits a 130 km ride in one link, splits longer rides into parts
+  const spacing = Math.max(10000, Math.min(15000, D / (GM_MAX_WAYPOINTS + 1)));
+  for (let d = spacing; d < D - spacing * 0.5; d += spacing) {
+    const i0 = Math.round(d / STEP); let bi = i0, bs = -Infinity;
+    for (let j = Math.max(1, i0 - 50); j <= Math.min(m - 2, i0 + 50); j++) { const sc = c.cls[j] * 10 - Math.abs(j - i0) / 10; if (sc > bs) { bs = sc; bi = j; } }
+    if (!pts.some((q) => Math.abs(q.i - bi) * STEP < 3000)) pts.push({ i: bi, p: s[bi] });
+  }
+  pts.sort((a, b) => a.i - b.i);
+  const Q = [{ i: 0, p: [c.locs[0].lat, c.locs[0].lng] }, ...pts, { i: m - 1, p: [c.locs.at(-1).lat, c.locs.at(-1).lng] }];
+  const f = (q) => q.p[0].toFixed(6) + ',' + q.p[1].toFixed(6);
+  const links = [];
+  for (let k = 0; k < Q.length - 1;) {
+    const e = Math.min(Q.length - 1, k + GM_MAX_WAYPOINTS + 1);
+    const seg = Q.slice(k, e + 1);
+    const wps = seg.slice(1, -1).map(f).join('|');
+    links.push({ from: seg[0].i * STEP, to: seg.at(-1).i * STEP, n: seg.length - 2,
+      url: `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(f(seg[0]))}&destination=${encodeURIComponent(f(seg.at(-1)))}${wps ? '&waypoints=' + encodeURIComponent(wps) : ''}&travelmode=driving` });
+    k = e;
+  }
+  return links;
+}
+function renderGmaps(c) {
+  const a = $('btnGmaps'), box = $('gmParts');
+  box.hidden = true; box.replaceChildren();
+  if (!c) return;
+  const links = gmapsLinks(c);
+  if (links.length === 1) { a.href = links[0].url; a.dataset.multi = ''; return; }
+  a.href = '#'; a.dataset.multi = '1';
+  box.append(el('p', { class: 'hint', text: `Google Maps takes ${GM_MAX_WAYPOINTS} stops per route, so this ride is split into ${links.length} parts. Open part 1 now and the next part when you reach its end.` }));
+  links.forEach((l, i) => box.append(el('a', { class: 'ghost gm-part', href: l.url, target: '_blank', rel: 'noopener' },
+    el('b', { text: `Part ${i + 1}` }), el('span', { class: 'num muted', text: `${fmtDist(l.from)} → ${fmtDist(l.to)}` }))));
+}
+$('btnGmaps').addEventListener('click', (e) => {
+  if ($('btnGmaps').dataset.multi) { e.preventDefault(); $('gmParts').hidden = !$('gmParts').hidden; }
+  else toast('Tip: in Google Maps, open route options and tick “Avoid highways”.', 5000);
+});
+
+/* ---------- imported lists ---------- */
+function parseCsvLine(line) {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+    else if (ch === '"') q = true; else if (ch === ',' || ch === ';' || ch === '\t') { out.push(cur); cur = ''; } else cur += ch;
+  }
+  out.push(cur); return out.map((s) => s.trim());
+}
+function parsePlaces(text, filename) {
+  const places = [];
+  const add = (n, lat, lng, d) => { lat = +lat; lng = +lng; if (isFinite(lat) && isFinite(lng) && !(lat === 0 && lng === 0) && Math.abs(lat) <= 90) places.push({ n: String(n || 'Unnamed place').trim().slice(0, 120), lat, lng, d: d ? String(d).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) : undefined }); };
+  const t = text.trimStart();
+  if (t.startsWith('<')) {
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    for (const pm of doc.getElementsByTagName('Placemark')) {
+      const pt = pm.getElementsByTagName('Point')[0];
+      const co = (pt || pm).getElementsByTagName('coordinates')[0]?.textContent.trim().split(/\s+/)[0];
+      if (!co) continue;
+      const [lng, lat] = co.split(',');
+      add(pm.getElementsByTagName('name')[0]?.textContent, lat, lng, pm.getElementsByTagName('description')[0]?.textContent);
+    }
+    for (const w of doc.getElementsByTagName('wpt')) add(w.getElementsByTagName('name')[0]?.textContent, w.getAttribute('lat'), w.getAttribute('lon'), w.getElementsByTagName('desc')[0]?.textContent);
+  } else if (t.startsWith('{') || t.startsWith('[')) {
+    const j = JSON.parse(text);
+    const feats = Array.isArray(j) ? j : j.features || [];
+    for (const f of feats) {
+      const g = f.geometry, pr = f.properties || {};
+      if (!g || g.type !== 'Point') continue;
+      add(pr.name || pr.Title || pr.title || pr.location?.name, g.coordinates[1], g.coordinates[0], pr.description || pr.location?.address || pr.address);
+    }
+  } else {
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    const head = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
+    const col = (...names) => head.findIndex((h) => names.includes(h));
+    let ni = col('name', 'title', 'place', 'venue'), la = col('lat', 'latitude', 'y'), lo = col('lng', 'lon', 'long', 'longitude', 'x'), di = col('description', 'desc', 'notes', 'note', 'address');
+    const start = la >= 0 && lo >= 0 ? 1 : 0;
+    if (start === 0) { ni = 0; la = 1; lo = 2; }
+    for (const line of lines.slice(start)) { const r = parseCsvLine(line); add(r[ni], r[la], r[lo], di >= 0 ? r[di] : undefined); }
+  }
+  if (!places.length) throw new Error(`No places with coordinates found in ${filename}.`);
+  return places;
+}
+async function unzipFirstKml(buf) {
+  const v = new DataView(buf);
+  for (let o = 0; o + 30 < buf.byteLength && v.getUint32(o, true) === 0x04034b50;) {
+    const method = v.getUint16(o + 8, true), size = v.getUint32(o + 18, true), nl = v.getUint16(o + 26, true), xl = v.getUint16(o + 28, true);
+    const name = new TextDecoder().decode(new Uint8Array(buf, o + 30, nl));
+    const data = new Uint8Array(buf, o + 30 + nl + xl, size);
+    if (/\.kml$/i.test(name)) {
+      if (method === 0) return new TextDecoder().decode(data);
+      if (method === 8 && 'DecompressionStream' in window) return await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+      break;
+    }
+    if (!size) break;
+    o += 30 + nl + xl + size;
+  }
+  throw new Error('Could not open this KMZ file. In Google My Maps, tick “Export as KML instead of KMZ” and import that file.');
+}
+$('listFile').addEventListener('change', async (e) => {
+  const file = e.target.files[0]; e.target.value = '';
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const isZip = new Uint8Array(buf.slice(0, 2)).join() === '80,75';
+    const text = isZip ? await unzipFirstKml(buf) : new TextDecoder().decode(buf);
+    const places = parsePlaces(text, file.name);
+    const lists = store.get('lists', []);
+    lists.push({ id: Date.now().toString(36), name: file.name.replace(/\.(kml|kmz|gpx|geojson|json|csv)$/i, ''), places });
+    if (!store.set('lists', lists)) throw new Error('This list is too large to store on this device.');
+    P.kinds.add('lists'); store.set('poiKinds', [...P.kinds]); syncPoiChips();
+    renderLists();
+    toast(`Imported ${places.length} places. They now show up when you search for stops.`);
+    findPois();
+  } catch (err) { toast(err.message || 'Could not read that file.', 5000); }
+});
+function renderLists() {
+  const lists = store.get('lists', []);
+  $('listCount').textContent = lists.length ? `· ${lists.length}` : '';
+  const ul = $('listList'); ul.replaceChildren();
+  for (const l of lists) {
+    ul.append(el('li', {},
+      el('div', { class: 'nm' }, el('b', { text: l.name }), el('small', { text: `${l.places.length} places` })),
+      el('button', { text: 'Show', onclick: () => { P.results = l.places.map((p) => ({ id: 'l' + l.id + p.lat + p.lng, name: p.n, lat: p.lat, lng: p.lng, kind: 'list', note: p.d, src: l.name, off: 0 })); renderPois(); map.fitBounds(L.latLngBounds(P.results.map((p) => [p.lat, p.lng])).pad(0.1)); } }),
+      el('button', { text: 'Delete', onclick: (ev) => {
+        const b = ev.currentTarget;
+        if (b.dataset.arm) { store.set('lists', store.get('lists', []).filter((x) => x.id !== l.id)); renderLists(); }
+        else { b.dataset.arm = '1'; b.textContent = 'Sure?'; setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = 'Delete'; } }, 3000); }
+      } })));
+  }
+}
+
+/* ---------- controls ---------- */
+function syncPoiChips() {
+  $('poiChips').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(P.kinds.has(b.dataset.k))));
+}
+$('poiChips').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const k = b.dataset.k;
+  if (P.kinds.has(k)) P.kinds.delete(k); else P.kinds.add(k);
+  store.set('poiKinds', [...P.kinds]); syncPoiChips();
+});
+$('poiFind').addEventListener('click', findPois);
+$('btnCoffee').addEventListener('click', () => {
+  $('panel').classList.remove('collapsed');
+  $('poiBlock').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  findPois();
+});
+function updateGoogleSearch() {
+  const c = S.cands[S.sel];
+  const ctr = c ? L.latLngBounds(c.coords).getCenter() : map.getCenter();
+  const z = c ? 10 : Math.max(9, Math.min(14, map.getZoom()));
+  const term = P.kinds.has('cycling') && !P.kinds.has('biker') ? 'cycling cafe' : 'motorcycle cafe';
+  $('poiGoogle').href = `https://www.google.com/maps/search/${encodeURIComponent(term)}/@${ctr.lat.toFixed(5)},${ctr.lng.toFixed(5)},${z}z`;
+}
+map.on('moveend', updateGoogleSearch);
+$('poiChips').addEventListener('click', updateGoogleSearch);
+
+/* called by app.js whenever the selected route changes */
+window.onRouteChanged = function (c) {
+  if (c) for (const p of P.results) { const n = nearestFine(c.samples, p.lat, p.lng); p.idx = n.i; p.off = n.d; p.along = n.i * STEP; }
+  renderRouteStops(c);
+  renderGmaps(c);
+  updateGoogleSearch();
+  if (!c) P.results = [];
+  renderPois();
+};
+
+syncPoiChips();
+renderLists();
+updateGoogleSearch();
+renderPois();
